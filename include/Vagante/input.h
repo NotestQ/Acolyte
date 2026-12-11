@@ -2,6 +2,25 @@
 #include <Vagante/graphic.h>
 #include <map>
 
+enum InputAction {
+    ACTION_LEFT,
+    ACTION_RIGHT,
+    ACTION_DOWN,
+    ACTION_UP,
+    ACTION_JUMP,
+    ACTION_MELEE,
+    ACTION_RANGE,
+    ACTION_SKILL,
+    ACTION_SWAP,
+    ACTION_WALK,
+    ACTION_MENU,
+    ACTION_PAUSE,
+    ACTION_INTERACT,
+    ACTION_EMOTE,
+    ACTION_CHAT,
+    NUM_ACTIONS
+};
+
 struct ActionBind {
     bool isKey;
     sf::Keyboard::Key key;

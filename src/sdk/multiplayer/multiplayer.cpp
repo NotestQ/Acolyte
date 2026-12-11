@@ -85,8 +85,7 @@ static unsigned GetUsedPalettes(std::vector<std::shared_ptr<Player>>& players, i
 }
 
 static int ChooseJoinAppearance(PlayerMenu* menu, int* randomizedClass = nullptr) {
-    int menuClass = GetPlayerClass(menu, nullptr);
-    int currentClass = randomizedClass ? *randomizedClass : menuClass;
+    int currentClass = randomizedClass ? *randomizedClass : GetPlayerClass(menu, nullptr);
     int palette = randomizedClass ? -1 : menu->playerPalette;
     if (sdk::Lobby::GetDuplicatePalettes()) return palette < 0 ? palette : palette % 4;
     if (currentClass == CLASS_RANDOM) return palette;
@@ -117,6 +116,8 @@ static int ChooseJoinAppearance(PlayerMenu* menu, int* randomizedClass = nullptr
             menu->playerPalette = palette;
             if (step != 0) {
                 menu->playerClass = index;
+                // The selected background might only be available for the previous class
+                menu->selectedBackgroundIndex = -1;
                 menu->updateTextContainer = true;
                 UpdateClassBackgrounds(menu);
                 UpdateClassPalettes(menu);
@@ -145,8 +146,24 @@ void selectRandomClassDetour(SafetyHookContext& ctx) {
     PlayerCustomizeMenu* customize = *reinterpret_cast<PlayerCustomizeMenu**>(ctx.ebp - 0x14);
     unsigned slot = *reinterpret_cast<unsigned*>(ctx.ebp + 8);
     auto& menus = *customize->guis;
-    if (slot < menus.size() && menus[slot])
-        ChooseJoinAppearance(menus[slot].get(), reinterpret_cast<int*>(ctx.ebp - 0x1C));
+    if (slot >= menus.size() || !menus[slot]) return;
+
+    auto* menu = menus[slot].get();
+    GetPlayerClass(menu, nullptr);
+    int character = ctx.eax;
+    // Pet affinities need Beastmaster, otherwise pick from the menu's classes
+    if (character != CLASS_BEASTMASTER) {
+        bool duplicates = sdk::Lobby::GetDuplicatePalettes();
+        std::vector<PlayerClass> classes;
+        for (auto candidate : menu->availableClasses) {
+            if (candidate == CLASS_RANDOM || candidate == CLASS_SKELETON || candidate == CLASS_BEASTMASTER) continue;
+            if (!duplicates && GetUsedPalettes(*customize->players, candidate, slot) == 15) continue;
+            classes.push_back(candidate);
+        }
+        if (!classes.empty()) character = classes[std::rand() % classes.size()];
+    }
+    ChooseJoinAppearance(menu, &character);
+    ctx.eax = character;
 }
 
 // The game gives up after four palettes, try the next class if they're all taken
@@ -199,7 +216,7 @@ namespace Multiplayer {
         unsigned runStatsBytes = playerSlots * sizeof(std::map<std::string, int>);
         unsigned controlSchemeBytes = playerSlots * sizeof(ControlScheme);
         unsigned playerInformationBytes = playerSlots * sizeof(PlayerInformation);
-        unsigned healingRecordBytes = playerSlots * sizeof(Bonfire::HealingPlayerState);
+        unsigned healingRecordBytes = playerSlots * sizeof(HealingPlayerState);
         unsigned triggerCountBytes = playerSlots * sizeof(int);
         unsigned lastPlayerIndex = playerSlots - 1;
 
@@ -358,7 +375,8 @@ namespace Multiplayer {
         static SafetyHookMid menuAppearanceHook = Utils::CreateMidHook(reinterpret_cast<void*>(moduleBaseAddress + 0x30DDA6), initializeMenuAppearanceDetour);
         static SafetyHookMid joinAppearanceHook = Utils::CreateMidHook(reinterpret_cast<void*>(moduleBaseAddress + 0x309191), selectJoinAppearanceDetour);
         static SafetyHookMid selectPaletteHook = Utils::CreateMidHook(reinterpret_cast<void*>(moduleBaseAddress + 0x31DF92), selectPaletteDetour);
-        static SafetyHookMid randomClassHook = Utils::CreateMidHook(reinterpret_cast<void*>(moduleBaseAddress + 0x3088B5), selectRandomClassDetour);
+        // Choose the class before addRandomizedPlayer picks its background
+        static SafetyHookMid randomClassHook = Utils::CreateMidHook(reinterpret_cast<void*>(moduleBaseAddress + 0x308809), selectRandomClassDetour);
         static SafetyHookMid hudPositionHook = Utils::CreateMidHook(reinterpret_cast<void*>(moduleBaseAddress + 0x30E614), positionExtraHudDetour);
         static SafetyHookMid graveAccessHook = Utils::CreateMidHook(reinterpret_cast<void*>(moduleBaseAddress + 0x1C9015), boundGraveAccessDetour);
         static SafetyHookMid finishGravesHook = Utils::CreateMidHook(reinterpret_cast<void*>(moduleBaseAddress + 0x1C911D), finishGravesDetour);
@@ -368,6 +386,7 @@ namespace Multiplayer {
         InitGameplay();
         InitStorage();
         InitProtocol();
+        InitSessionData();
 
         Utils::CreateHook(reinterpret_cast<void*>(moduleBaseAddress + 0x30E4A0),
             &selectVisibleHudDetour, reinterpret_cast<void**>(&pOriginalDrawHud));

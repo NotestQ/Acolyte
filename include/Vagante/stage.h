@@ -64,7 +64,7 @@ struct Cutscene {
     bool fadingOut;
 };
 
-struct Room {
+struct alignas(4) Room {
     char padding[0xec];
 };
 

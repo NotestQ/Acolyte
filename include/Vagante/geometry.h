@@ -36,15 +36,15 @@ struct bvhTreeNode {
     int height;
 };
 
-struct bvhTree {
-    struct CollisionPair {
-        int nextFree;
-        int aId;
-        int bId;
-        std::shared_ptr<Entity> a;
-        std::shared_ptr<Entity> b;
-    };
+struct CollisionPair {
+    int nextFree;
+    int aId;
+    int bId;
+    std::shared_ptr<Entity> a;
+    std::shared_ptr<Entity> b;
+};
 
+struct bvhTree {
     int m_root;
     std::vector<bvhTreeNode> m_nodes;
     int m_nodeCount;
@@ -56,7 +56,7 @@ struct bvhTree {
     std::set<int> m_deleteBuffer;
     std::vector<std::pair<int, int>> m_newPairBuffer;
     int m_freePairList;
-    std::vector<bvhTree::CollisionPair> m_pairs;
+    std::vector<CollisionPair> m_pairs;
 };
 
 #pragma warning(pop)

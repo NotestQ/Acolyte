@@ -2,6 +2,7 @@
 #include <Vagante/entities.h>
 #include <safetyhook.hpp>
 #include <cstdint>
+#include <gameplay_patches.h>
 #include "multiplayer.h"
 
 static uintptr_t moduleBaseAddress = (uintptr_t)GetModuleHandleA(NULL);
@@ -20,21 +21,31 @@ void restoreHealingAllowanceDetour(SafetyHookContext& ctx) {
     ExtendHealingAllowance(*reinterpret_cast<Level**>(ctx.ebp - 0x40));
 }
 
-void scaleExtraPlayersDetour(SafetyHookContext& ctx) {
-    if (ctx.ebx <= 4) return;
+[[acolyte::patch(Monster::ApplyScaling, Prefix, High)]]
+static void scaleExtraPlayers(int players, float& health, float& damage) {
     // The game stops scaling at four players, continue the same increase for the rest
+    if (players <= 4) return;
+    health = 1.0f + 0.25f * (players - 1);
+    damage = 1.0f + 0.10f * (players - 1);
+}
+
+static void monsterScalingDetour(SafetyHookContext& ctx) {
+    using sdk::detail::PatchPoint;
     Monster* monster = reinterpret_cast<Monster*>(ctx.esi);
-    monster->healthScaleFactor = 1.0f + 0.25f * (ctx.ebx - 1);
-    monster->damageScaleFactor = 1.0f + 0.10f * (ctx.ebx - 1);
+    int players = static_cast<int>(ctx.ebx);
+    sdk::Scaling scale{*monster, players, monster->healthScaleFactor, monster->damageScaleFactor};
+    Dispatch(PatchPoint::MonsterApplyScalingPrefix, scale);
+    sdk::Scaled result{*monster, players, monster->healthScaleFactor, monster->damageScaleFactor};
+    Dispatch(PatchPoint::MonsterApplyScalingPostfix, result);
 }
 
 // This offset no longer fits in one byte with the larger healing array
 void bonfireShrinkEndDetour(SafetyHookContext& ctx) {
-    ctx.esi = ctx.edx + Multiplayer::playerSlots * sizeof(Bonfire::HealingPlayerState);
+    ctx.esi = ctx.edx + Multiplayer::playerSlots * sizeof(HealingPlayerState);
 }
 
 void bonfireAllocationEndDetour(SafetyHookContext& ctx) {
-    ctx.eax = ctx.edi + Multiplayer::playerSlots * sizeof(Bonfire::HealingPlayerState);
+    ctx.eax = ctx.edi + Multiplayer::playerSlots * sizeof(HealingPlayerState);
 }
 
 void bonfireSeatDetour(SafetyHookContext& ctx) {
@@ -72,11 +83,11 @@ void readBonfireHealingDetour(SafetyHookContext& ctx) {
 }
 
 void receiveBonfirePlayersDetour(SafetyHookContext& ctx) {
-    ctx.eip = moduleBaseAddress + (ctx.edx < Multiplayer::playerSlots * sizeof(Bonfire::HealingPlayerState) ? 0x101E03 : 0x1020ED);
+    ctx.eip = moduleBaseAddress + (ctx.edx < Multiplayer::playerSlots * sizeof(HealingPlayerState) ? 0x101E03 : 0x1020ED);
 }
 
 void distributeCookedFoodDetour(SafetyHookContext& ctx) {
-    ctx.eip = moduleBaseAddress + (ctx.eax < Multiplayer::playerSlots * sizeof(Bonfire::HealingPlayerState) ? 0x100ED0 : 0x100F30);
+    ctx.eip = moduleBaseAddress + (ctx.eax < Multiplayer::playerSlots * sizeof(HealingPlayerState) ? 0x100ED0 : 0x100F30);
 }
 
 static void ResetGrave(Grave* grave) {
@@ -149,7 +160,7 @@ namespace Multiplayer {
     void InitGameplay() {
         static SafetyHookMid healingAllowanceHook = Utils::CreateMidHook(reinterpret_cast<void*>(moduleBaseAddress + 0x246FFA), initializeHealingAllowanceDetour);
         static SafetyHookMid restoredAllowanceHook = Utils::CreateMidHook(reinterpret_cast<void*>(moduleBaseAddress + 0x1D1FCF), restoreHealingAllowanceDetour);
-        static SafetyHookMid enemyScalingHook = Utils::CreateMidHook(reinterpret_cast<void*>(moduleBaseAddress + 0x2B392E), scaleExtraPlayersDetour);
+        static SafetyHookMid enemyScalingHook = Utils::CreateMidHook(reinterpret_cast<void*>(moduleBaseAddress + 0x2B392E), monsterScalingDetour);
 
         static SafetyHookMid bonfireShrinkHook = Utils::CreateMidHook(reinterpret_cast<void*>(moduleBaseAddress + 0xFF6BE), bonfireShrinkEndDetour);
         static SafetyHookMid bonfireAllocationHook = Utils::CreateMidHook(reinterpret_cast<void*>(moduleBaseAddress + 0x103DCD), bonfireAllocationEndDetour);

@@ -11,9 +11,7 @@
 static uintptr_t moduleBaseAddress = (uintptr_t)GetModuleHandleA(NULL);
 
 using LoadClassSpritesFn = void(__thiscall*)(Player* playerThis, PlayerClass character, int palette);
-using LoadSpriteTextureFn = void(__thiscall*)(Sprite* spriteThis);
 using CleanUpFn = void(__thiscall*)(GameEngine* engineThis);
-static LoadSpriteTextureFn LoadSpriteTexture = nullptr;
 
 struct TintedTexture {
     sf::Texture texture;
@@ -48,7 +46,7 @@ static void TintSprite(Sprite& sprite, unsigned seed, bool tint, PlayerTextureCa
         return;
     }
     // lazyLoadTexture sets the sprite's texture coordinates and frame counts too
-    LoadSpriteTexture(&sprite);
+    sdk::Resources::LoadSpriteTexture(&sprite);
     if (!sprite.texture) return;
     auto original = cache.originals.find(sprite.texture);
     sf::Texture* source = original == cache.originals.end() ? sprite.texture : original->second;
@@ -169,7 +167,6 @@ void __fastcall cleanUpTexturesDetour(GameEngine* engineThis, void*) {
 
 namespace Multiplayer {
     bool InitPalettes() {
-        LoadSpriteTexture = reinterpret_cast<LoadSpriteTextureFn>(moduleBaseAddress + 0x3B9F00);
         Utils::CreateHook(reinterpret_cast<void*>(moduleBaseAddress + 0x2C8070),
             &loadPlayerSpritesDetour, reinterpret_cast<void**>(&pOriginalLoadClassSprites));
         Utils::CreateHook(reinterpret_cast<void*>(moduleBaseAddress + 0x1C1050),

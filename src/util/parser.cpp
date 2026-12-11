@@ -2,76 +2,14 @@
 #include "parser.h"
 #include "toml.hpp"
 #include <vector>
-#include <unordered_map>
 #include <string>
 #include <filesystem>
-#include <iostream>
+#include <sstream>
 #include <unordered_set>
-#include <regex>
+#include <algorithm>
 
 static Logger mainLogger("Acolyte");
 namespace fs = std::filesystem;
-
-// Implements https://en.wikipedia.org/wiki/Topological_sorting#Depth-first_search
-static bool DepthFirstSearch(const std::string& modName,
-    const Graph& graph,
-    std::unordered_set<std::string>& visiting,
-    std::unordered_set<std::string>& visited,
-    std::vector<std::string>& result,
-    std::vector<std::string>& cycle)
-{
-    if (visited.contains(modName)) return false;
-    if (visiting.contains(modName)) {
-        cycle.insert(cycle.begin(), modName);
-        return true; // found cycle
-    }
-
-    visiting.insert(modName);
-    auto dependencies = graph.find(modName);
-    if (dependencies != graph.end()) {
-        // Gets the std::unordered_set then loops through it
-        // Loops through all the dependencies in this mod, trying to find a mod we're currently checking/recursing through/visiting
-        // When it returns true it goes all the way back to the original mod, so the cycle vector will have the full path.
-        for (const auto& dep : dependencies->second) {
-            if (DepthFirstSearch(dep, graph, visiting, visited, result, cycle)) {
-                // Mod in this instance would be the dependency
-                // with dep being what the search was called for originally
-                if (cycle.back() != modName)
-                    cycle.insert(cycle.begin(), modName);
-                return true;
-            }
-        }
-    }
-
-    visiting.erase(modName);
-    visited.insert(modName);
-    result.insert(result.begin(), modName);
-    return false;
-}
-
-static std::optional<std::vector<std::string>> TopologicalSort(Graph& graph) {
-    std::unordered_set<std::string> visiting;
-    std::unordered_set<std::string> visited;
-    std::vector<std::string> result;
-    std::vector<std::string> cycle;
-
-    for (auto& mod : graph) {
-        if (!visited.contains(mod.first)) {
-            if (DepthFirstSearch(mod.first, graph, visiting, visited, result, cycle)) {
-                std::string cycleStr = "";
-                for (auto& cycleMod : cycle) {
-                    cycleStr = cycleStr + cycleMod;
-                    if (cycleMod != cycle.front())
-                        cycleStr = cycleStr + " -> ";
-                }
-                mainLogger.LogError((std::string)"Mods will not load, circular dependencies detected:\n" + "    ", cycleStr);
-                return std::nullopt;
-            }
-        }
-    }
-
-    return result;
-}
 
 static std::optional<ModManifest> ReadManifest(const fs::path& filePath) {
     try {
@@ -118,6 +56,8 @@ static std::optional<ModManifest> ReadManifest(const fs::path& filePath) {
             }
         }
 
+        manifest.description = manifestToml["description"].value_or(std::string{});
+        manifest.preview = manifestToml["preview"].value_or(std::string("preview.png"));
         manifest.manifest_path = filePath;
         return manifest;
     }
@@ -129,40 +69,72 @@ static std::optional<ModManifest> ReadManifest(const fs::path& filePath) {
     }
 }
 
-std::optional<std::vector<ModManifest>> ParseMods(const fs::path &modsFolderPath) {
-    for (const auto& mod : fs::directory_iterator(modsFolderPath)) {
-        if (!mod.is_directory())
+ModManifest* FindMod(std::vector<ModManifest>& mods, const std::string& name) {
+    for (auto& mod : mods) {
+        if (mod.name == name) return &mod;
+    }
+    return nullptr;
+}
+
+std::vector<ModManifest> ReadMods(fs::path modsFolderPath) {
+    std::vector<ModManifest> mods;
+    for (auto& folder : fs::directory_iterator(modsFolderPath)) {
+        if (!folder.is_directory()) continue;
+        auto path = folder.path() / "manifest.toml";
+        if (!fs::is_regular_file(path)) continue;
+        auto manifest = ReadManifest(path);
+        if (!manifest) continue;
+        if (FindMod(mods, manifest->name)) {
+            mainLogger.LogError("Duplicate mod name: " + manifest->name);
             continue;
-        
-        for (const auto& file : fs::directory_iterator(mod)) {
-            auto filePath = file.path();
-            if (filePath.filename() == "manifest.toml") {
-                mainLogger.LogDebug("Reading " + mod.path().filename().string() + "'s manifest");
-                auto manifest = ReadManifest(filePath);
-                if (manifest)
-                    ManifestMap[manifest->name] = *manifest;
+        }
+        mods.push_back(*manifest);
+    }
+    std::sort(mods.begin(), mods.end(), [](auto& first, auto& second) { return first.name < second.name; });
+    return mods;
+}
+
+bool SortMods(std::vector<ModManifest>& mods, std::string& error) {
+    std::vector<ModManifest> sorted;
+    std::unordered_set<std::string> remaining;
+    for (auto& mod : mods) remaining.insert(mod.name);
+
+    // Pick the first mod that's ready so unrelated mods keep their load order
+    while (sorted.size() < mods.size()) {
+        auto next = std::find_if(mods.begin(), mods.end(), [&](auto& mod) {
+            if (!remaining.contains(mod.name)) return false;
+            for (auto& dependency : mod.dependencies) {
+                if (remaining.contains(dependency)) return false;
+            }
+            return true;
+        });
+        if (next == mods.end()) {
+            error = "Circular mod dependencies";
+            return false;
+        }
+        sorted.push_back(*next);
+        remaining.erase(next->name);
+    }
+    mods = std::move(sorted);
+    return true;
+}
+
+bool CheckModOrder(std::vector<ModManifest>& mods, std::string& error) {
+    std::unordered_set<std::string> loaded;
+    for (auto& mod : mods) {
+        for (auto& dependency : mod.dependencies) {
+            if (!loaded.contains(dependency)) {
+                error = mod.name + " needs " + dependency + " enabled and loaded before it.";
+                return false;
             }
         }
-    }
-    mainLogger.LogDebug("Building graph");
-    Graph graph;
-    std::vector<ModManifest> finalList;
-    for (const auto& manifestKV : ManifestMap) {
-        if (manifestKV.second.dependencies.empty()) {
-            finalList.push_back(manifestKV.second);
-            continue;
-        }  
-        graph[manifestKV.first] = manifestKV.second.dependencies;
-    }
-    mainLogger.LogDebug("Sorting graph");
-    auto sortedList = TopologicalSort(graph);
-    
-    if (sortedList) {
-        for (auto& modName : *sortedList) {
-            finalList.push_back(ManifestMap[modName]);
+        for (auto& incompatible : mod.incompatible) {
+            if (FindMod(mods, incompatible)) {
+                error = mod.name + " is incompatible with " + incompatible + ".";
+                return false;
+            }
         }
-
-        return finalList;
+        loaded.insert(mod.name);
     }
-    return std::nullopt;
+    return true;
 }

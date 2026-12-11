@@ -2,6 +2,7 @@
 #include "Vagante/entities.h"
 #include <Vagante/ui.h>
 #include <Acolyte/exports.h>
+#include <Acolyte/loadout.h>
 #include <string>
 #include <optional>
 #include <filesystem>
@@ -64,26 +65,32 @@ namespace sdk::PlayerClass {
 
         // Helper to set multiple stats at once and be able to chain call functions
         ACOLYTE_API ModdedClass* SetStats(const ClassStats& stats);
+        // Returns nullptr if an item came from StartingItem::From, give those in OnStartingLoadout instead
+        ACOLYTE_API ModdedClass* SetLoadout(StartingLoadout loadout);
     };
 
     using GetClassNameFn = std::string* (__fastcall*)(std::string* __return_storage_ptr__, int classIndex);
     using GetPlayerClassFn = int(__fastcall*)(PlayerMenu* menuThis, void* edx);
-    using SetStartingAttributesFn = void(__cdecl*)(std::shared_ptr<Player> player, void* unused);
+    using SetStartingAttributesFn = void(__cdecl*)(std::shared_ptr<::Player> player, void* unused);
 
-    inline std::unordered_map<std::string, ModdedClass> ModdedClassMap;
-    inline std::vector<std::string> ModdedClassList{}; // Add 7, 6 if not counting skeleton
+    // Modded names in registration order
+    ACOLYTE_API std::vector<std::string> GetRegisteredNames();
 
     // New player class using displayName for both folder and display
-    // Expects: <calling_mod_folder>/classes/<displayName>/text.png and /1 - 4
+    // Expects: <calling_mod_folder>/classes/<displayName>/text.png, optional icon.png and /1 - 4
     ACOLYTE_API std::optional<ModdedClass*> Register(const std::string& displayName, bool loadAssets = true);
 
     // New player class with separate folder name and display name
-    // Expects: <calling_mod_folder>/classes/<className>/text.png and /1 - 4
+    // Expects: <calling_mod_folder>/classes/<className>/text.png, optional icon.png and /1 - 4
     ACOLYTE_API std::optional<ModdedClass*> Register(const std::string& className, const std::string& displayName, bool loadAssets = true);
+    // A string literal also converts to bool, keep it on the folder and display name overload
+    inline std::optional<ModdedClass*> Register(const std::string& className, const char* displayName, bool loadAssets = true) {
+        return Register(className, std::string(displayName), loadAssets);
+    }
 
     // New player class with custom path
-    // Expects: <customPath>/text.png and /1 - 4
-    ACOLYTE_API std::optional<ModdedClass*> Register(const std::filesystem::path& customPath, const std::string& displayName, bool loadAssets = true);
+    // Expects: <customPath>/text.png, optional icon.png and /1 - 4
+    ACOLYTE_API std::optional<ModdedClass*> RegisterFromPath(const std::filesystem::path& customPath, const std::string& displayName, bool loadAssets = true);
 
     // Helper functions
 

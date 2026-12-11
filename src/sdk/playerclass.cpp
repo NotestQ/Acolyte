@@ -3,29 +3,57 @@
 #include <Acolyte/utils.h>
 #include <Acolyte/logger.h>
 #include <Acolyte/ui.h>
+#include <resource_cache.h>
 #include <filesystem>
 #include <optional>
 #include <algorithm>
 #include <safetyhook.hpp>
 #include <sdk_registry.h>
+#include <save_selections.h>
 #undef LoadIcon
 
 namespace fs = std::filesystem;
 
+namespace sdk::PlayerClass {
+    static std::unordered_map<std::string, ModdedClass> ModdedClassMap;
+    static std::vector<std::string> ModdedClassList;
+
+    std::vector<std::string> GetRegisteredNames() {
+        return ModdedClassList;
+    }
+}
+
 static Logger playerClassLogger("Acolyte");
 static const uintptr_t moduleBaseAddress = (uintptr_t)GetModuleHandleA(NULL);
+static constexpr int firstModdedClass = NUM_PLAYER_CLASSES + 1; // +1 because 7 is taken
+struct ClassMenuSheet {
+    std::string path;
+    std::unordered_map<int, int> frames;
+};
+static ClassMenuSheet classIcons{"gui/character_menu/class_icons.png"};
+static ClassMenuSheet classText{"gui/character_menu/class_text.png"};
 sdk::PlayerClass::GetPlayerClassFn pOriginalGetPlayerClass = nullptr;
 
 void drawCustomizeMenuFrameDetour(SafetyHookContext& ctx) {
-    PlayerMenu* menu = reinterpret_cast<PlayerMenu*>(ctx.esi);
-    int playerClassIndex = pOriginalGetPlayerClass(menu, NULL);
-    // Corrects text.png wrapping, player class 6 (random) will always be at the fifth position
-    // 8 and above will always be two behind
-    if (playerClassIndex == 6) playerClassIndex = 5;
-    else if (playerClassIndex > 5) playerClassIndex -= 2;
+    int& frame = *reinterpret_cast<int*>(ctx.esp);
+    if (frame < CLASS_RANDOM) return;
 
-    uint32_t* pushedFramePtr = reinterpret_cast<uint32_t*>(ctx.esp);
-    *pushedFramePtr = playerClassIndex;
+    auto menu = reinterpret_cast<PlayerMenu*>(ctx.esi);
+    auto sprite = reinterpret_cast<Sprite*>(ctx.ecx);
+    bool isIcon = sprite == &menu->classIconsSprite;
+    auto& sheet = isIcon ? classIcons : classText;
+    auto found = sheet.frames.find(frame);
+    if (found != sheet.frames.end()) {
+        frame = found->second;
+        sdk::Resources::RefreshSpriteTexture(*sprite, frame);
+        return;
+    }
+
+    // A class without its own PNG can still have a frame in the resource pack
+    if (!isIcon) frame = frame == CLASS_RANDOM ? 5 : frame - 2;
+    auto texture = TextureDataMap.find(sheet.path);
+    if (texture != TextureDataMap.end() && texture->second.originalFrames > 0)
+        frame = (std::min)(frame, texture->second.originalFrames - 1);
 }
 
 void classNameSwitchDetour(SafetyHookContext& ctx) {
@@ -34,10 +62,8 @@ void classNameSwitchDetour(SafetyHookContext& ctx) {
     if (!moddedClass)
         return;
 
-    std::string replacement = (*moddedClass)->name;
-
     std::string* local = reinterpret_cast<std::string*>(ctx.ebp - 0x5c);
-    *local = replacement;
+    *local = (*moddedClass)->name;
 
     // Midhooks are trampolines, so they preserve the original instruction
     // We increase the instruction pointer by the amount of bytes in the original instruction to skip it
@@ -45,11 +71,11 @@ void classNameSwitchDetour(SafetyHookContext& ctx) {
 }
 
 void classGfxPathDetour(SafetyHookContext& ctx) {
-    int classIndex = static_cast<int>(ctx.esi) - 8;
-    if (classIndex < 0)
+    int classIndex = static_cast<int>(ctx.esi);
+    if (!sdk::PlayerClass::IsModdedClass(classIndex))
         return;
 
-    auto moddedClass = sdk::PlayerClass::GetByModdedIndex(classIndex);
+    auto moddedClass = sdk::PlayerClass::GetByIndex(classIndex);
     if (!moddedClass) {
         playerClassLogger.LogError("Failed to get class with index " + std::to_string(classIndex));
         return;
@@ -78,21 +104,16 @@ void checkRestartClassesDetour(SafetyHookContext& ctx) {
 }
 
 void setStartingItemDetour(SafetyHookContext& ctx) {
-#define breakSwitch ctx.eip = moduleBaseAddress + 0x30B4E0; return; // Equivalent of a break; on the switch
-
     Player* player = reinterpret_cast<Player*>(ctx.ecx);
-    int classIndex = static_cast<int>(player->playerClass) - 8;
-    auto playerClass = sdk::PlayerClass::GetByModdedIndex(classIndex);
+    auto playerClass = sdk::PlayerClass::GetByIndex(player->playerClass);
 
     if (!playerClass) {
-        playerClassLogger.LogError("Was unexpectedly not able to find index " + std::to_string(classIndex));
+        playerClassLogger.LogError("Was unexpectedly not able to find index " + std::to_string(player->playerClass));
         return;
     }
 
     if (!(*playerClass)->_debugUseFallbackWeapon)
-        breakSwitch
-
-#undef breakSwitch
+        ctx.eip = moduleBaseAddress + 0x30B4E0; // Continue with the background items
 }
 
 sdk::PlayerClass::GetClassNameFn pOriginalGetClassName = nullptr;
@@ -102,8 +123,7 @@ std::string* __fastcall getClassNameDetour(std::string* returnStoragePtr, int cl
     if (!moddedClass)
         return ret;
 
-    std::string replacement = (*moddedClass)->name;
-    ret->assign(replacement);
+    ret->assign((*moddedClass)->name);
     return ret;
 }
 
@@ -163,7 +183,7 @@ namespace sdk::PlayerClass {
     static std::vector<ModdedClass*> assetLoadQueue;
 
     static void LoadQueuedAssets() {
-        if (!sdk::Resources::ResourcesInitialized) return;
+        if (assetLoadQueue.empty() || !sdk::Resources::ResourcesInitialized) return;
 
         std::vector<ModdedClass*> pending;
         pending.swap(assetLoadQueue);
@@ -179,49 +199,45 @@ namespace sdk::PlayerClass {
 
     ModdedClass* ModdedClass::LoadPalettes() {
         if (!sdk::Resources::ResourcesInitialized) return this;
-
+        bool loaded = true;
         for (int paletteI = 1; paletteI <= 4; paletteI++) {
             fs::path palettePath = mod_path / std::to_string(paletteI);
-            if (!fs::exists(palettePath)) {
+            if (!fs::is_directory(palettePath)) {
                 playerClassLogger.LogWarning("Palette folder with index " + std::to_string(paletteI) + " not found! Skipping...");
                 continue;
             }
 
-            for (const auto& entry : fs::directory_iterator(palettePath)) {
-                if (entry.is_regular_file()) {
-                    fs::path filePath = entry.path();
-                    std::string extension = filePath.extension().string();
-
-                    if (extension == ".png") {
-                        sf::Rect<int> rect{};
-                        sf::Texture newTexture{};
-                        std::string path = filePath.string();
-
-                        sdk::Resources::TextureConstructor(&newTexture);
-                        sdk::Resources::LoadTextureFromFile(&newTexture, &path, &rect);
-                        std::replace(path.begin(), path.end(), '\\', '/'); // Load texture from file is fine with either, map isn't
-
-                        TextureData data{};
-                        data.texture = newTexture;
-                        data.images = {};
-                        TextureDataMap[path] = data;
-                    }
+            for (auto& entry : fs::directory_iterator(palettePath)) {
+                if (!entry.is_regular_file() || entry.path().extension() != ".png") continue;
+                auto path = entry.path().generic_string();
+                if (!sdk::Resources::LoadPaletteTexture(path)) {
+                    playerClassLogger.LogError("Failed to load palette texture: " + path);
+                    loaded = false;
                 }
             }
         }
-        _paletteLoaded = true;
+        _paletteLoaded = loaded;
         return this;
     }
 
+    static bool LoadClassFrame(ClassMenuSheet& sheet, int index, fs::path imagePath) {
+        int frame = sdk::Resources::AppendTextureFrame(sheet.path, imagePath.string(), 64);
+        if (frame < 0) return false;
+        sheet.frames[index] = frame;
+        return true;
+    }
+
     ModdedClass* ModdedClass::LoadIcon() {
-        _iconLoaded = true;
+        if (_iconLoaded) return this;
+        auto path = mod_path / "icon.png";
+        if (fs::is_regular_file(path))
+            _iconLoaded = LoadClassFrame(classIcons, index, path);
         return this;
     }
 
     ModdedClass* ModdedClass::LoadText() {
-        if (!_textLoaded && sdk::Resources::AppendTextureImage(
-            "gui/character_menu/class_text.png", (mod_path / "text.png").string(), 64))
-            _textLoaded = true;
+        if (!_textLoaded)
+            _textLoaded = LoadClassFrame(classText, index, mod_path / "text.png");
         return this;
     }
 
@@ -242,7 +258,7 @@ namespace sdk::PlayerClass {
     }
 
     static std::optional<ModdedClass*> RegisterInternal(const fs::path& classPath, const std::string& displayName, bool loadAssets) {
-        if (!fs::exists(classPath) || !fs::is_directory(classPath)) {
+        if (!fs::is_directory(classPath)) {
             playerClassLogger.LogError("Class folder does not exist: " + classPath.string());
             return std::nullopt;
         }
@@ -255,11 +271,10 @@ namespace sdk::PlayerClass {
         auto& newClass = ModdedClassMap[displayName];
         newClass.name = displayName;
         newClass.moddedindex = ModdedClassList.size();
-        newClass.index = PlayerClassList.size() + newClass.moddedindex + 1; // +1 because 7 is taken
+        newClass.index = firstModdedClass + newClass.moddedindex;
+        SaveSelections::Register(SaveSelections::Class, newClass.index, displayName);
         newClass.mod_path = classPath;
-        std::string gfxPath = classPath.string();
-        std::replace(gfxPath.begin(), gfxPath.end(), '\\', '/'); // Vagante uses forward slashes so...
-        newClass.gfxPathStorage = gfxPath + "/";
+        newClass.gfxPathStorage = classPath.generic_string() + "/"; // Vagante uses forward slashes so...
         newClass.gfxPath = newClass.gfxPathStorage.c_str(); // Store both as sometimes Vagante needs a pointer with a longer lifetime
 
         ModdedClassList.push_back(displayName);
@@ -292,8 +307,13 @@ namespace sdk::PlayerClass {
         return RegisterInternal(classPath, displayName, loadAssets);
     }
 
-    std::optional<ModdedClass*> Register(const fs::path& customPath, const std::string& displayName, bool loadAssets) {
+    std::optional<ModdedClass*> RegisterFromPath(const fs::path& customPath, const std::string& displayName, bool loadAssets) {
         return RegisterInternal(customPath, displayName, loadAssets);
+    }
+
+    // Older mods import Register with a path under this name
+    ACOLYTE_API std::optional<ModdedClass*> Register(const fs::path& customPath, const std::string& displayName, bool loadAssets) {
+        return RegisterFromPath(customPath, displayName, loadAssets);
     }
 
     std::optional<ModdedClass*> GetByName(const std::string& displayName) {
@@ -305,12 +325,13 @@ namespace sdk::PlayerClass {
     }
 
     std::optional<ModdedClass*> GetByIndex(int gameIndex) {
-        return GetByModdedIndex(gameIndex - 8);
+        if (gameIndex < firstModdedClass) return std::nullopt;
+        return GetByModdedIndex(gameIndex - firstModdedClass);
     }
 
     std::optional<ModdedClass*> GetByModdedIndex(int moddedIndex) {
         if (moddedIndex >= 0 && (uint)moddedIndex < ModdedClassList.size()) {
-            return &ModdedClassMap[ModdedClassList[moddedIndex]];
+            return &ModdedClassMap.at(ModdedClassList[moddedIndex]);
         }
         return std::nullopt;
     }
@@ -320,8 +341,7 @@ namespace sdk::PlayerClass {
     }
 
     bool IsModdedClass(int gameIndex) {
-        // Base classes are 0-6, modded classes start at 8+
-        return gameIndex >= 8;
+        return gameIndex >= firstModdedClass;
     }
 
     void InitPlayerClass() {
@@ -334,7 +354,8 @@ namespace sdk::PlayerClass {
         static SafetyHookMid portraitClassSwitchHook = safetyhook::create_mid(reinterpret_cast<void*>(moduleBaseAddress + 0x2C69DB), portraitClassSwitchDetour);
         static SafetyHookMid portraitGfxPathHook = safetyhook::create_mid(reinterpret_cast<void*>(moduleBaseAddress + 0x2C69F7), classGfxPathDetour);
         static SafetyHookMid classNameSwitchHook = safetyhook::create_mid(reinterpret_cast<void*>(moduleBaseAddress + 0x318094), classNameSwitchDetour); // Line 389 of drawGameOverStats
-        static SafetyHookMid drawCustomizeMenuFrameHook = safetyhook::create_mid(reinterpret_cast<void*>(moduleBaseAddress + 0x31316C), drawCustomizeMenuFrameDetour); // Line 143 of DrawCustomizeMenu
+        static SafetyHookMid classIconFrameHook = Utils::CreateMidHook(reinterpret_cast<void*>(moduleBaseAddress + 0x313152), drawCustomizeMenuFrameDetour);
+        static SafetyHookMid classTextFrameHook = Utils::CreateMidHook(reinterpret_cast<void*>(moduleBaseAddress + 0x31316C), drawCustomizeMenuFrameDetour);
         static SafetyHookMid setStartingItemHook = safetyhook::create_mid(reinterpret_cast<void*>(moduleBaseAddress + 0x30C56E), setStartingItemDetour); // Line 859 of setStartingItems
 
         static SafetyHookMid restartClassHook = Utils::CreateMidHook(reinterpret_cast<void*>(moduleBaseAddress + 0x1C1B0D), restartPlayerClassDetour);

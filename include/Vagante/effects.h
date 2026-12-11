@@ -2,7 +2,7 @@
 #include <Vagante/sfml.h>
 #include <Vagante/graphic.h>
 
-struct Particle {
+struct alignas(4) Particle {
     char padding[0x78];
 };
 
@@ -27,6 +27,6 @@ struct WaveEcho {
     float alphaFade;
 };
 
-struct SpecialEffect {
+struct alignas(8) SpecialEffect {
     char padding[0x240];
 };

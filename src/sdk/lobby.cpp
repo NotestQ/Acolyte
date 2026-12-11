@@ -14,7 +14,7 @@
 static uintptr_t moduleBaseAddress = (uintptr_t)GetModuleHandleA(NULL);
 static int maxPlayers = 4;
 static bool duplicatePalettes = false;
-static std::atomic<int> hostedMaxPlayers = 4;
+std::atomic<int> Multiplayer::hostedMaxPlayers = 4;
 static NetMenu* hostingMenu;
 static GuiButton* maxPlayersButton;
 static GuiButton* duplicatePalettesButton;
@@ -22,6 +22,7 @@ static GuiButton* duplicatePalettesButton;
 using RefreshFn = void(__thiscall*)(NetMenu* menuThis, bool force);
 using MenuActionFn = void(__thiscall*)(NetMenu* menuThis, bool down);
 using MenuUpdateFn = void(__thiscall*)(NetMenu* menuThis);
+using MenuStepFn = NetMenuReturnValue(__thiscall*)(NetMenu* menuThis);
 
 using LobbyJoinedFn = void(__thiscall*)(Client* clientThis, LobbyEnter_t* result, bool failed);
 static LobbyJoinedFn LobbyJoined = nullptr;
@@ -130,20 +131,35 @@ void __fastcall destroyMenuDetour(NetMenu* menuThis, void*) {
     pOriginalDestroyMenu(menuThis);
 }
 
+static MenuStepFn pOriginalNetMenuStep = nullptr;
+static NetMenuReturnValue __fastcall netMenuStepDetour(NetMenu* menu, void*) {
+    auto action = pOriginalNetMenuStep(menu);
+    if (action >= NETMENU_HOST && action <= NETMENU_JOIN_LOBBY) {
+        if (auto error = Multiplayer::GetNetworkError()) {
+            menu->loading = false;
+            menu->overlayDialogString = error;
+            menu->overlayDialogFrames = 300;
+            return NETMENU_NONE;
+        }
+    }
+    return action;
+}
+
 void startServerDetour(SafetyHookContext& ctx) {
     Server* server = reinterpret_cast<Server*>(ctx.edi);
-    hostedMaxPlayers.store((std::min)(maxPlayers, sdk::Lobby::GetPlayerLimit()));
-    Multiplayer::vanillaHost = maxPlayers == 4 && !duplicatePalettes && !modsLoaded && !server->gameEngine.customRoomDatabase;
+    int limit = (std::min)(maxPlayers, sdk::Lobby::GetPlayerLimit());
+    Multiplayer::hostedMaxPlayers = limit;
+    Multiplayer::vanillaHost = limit <= 4 && !duplicatePalettes && Multiplayer::CanUseVanillaProtocol() && !server->gameEngine.customRoomDatabase;
 }
 
 void createLobbyDetour(SafetyHookContext& ctx) {
     // ESP + 4 is the member limit passed to CreateLobby
-    reinterpret_cast<int*>(ctx.esp)[1] = hostedMaxPlayers.load();
+    reinterpret_cast<int*>(ctx.esp)[1] = Multiplayer::hostedMaxPlayers.load();
 }
 
 void setLobbyMemberLimitDetour(SafetyHookContext& ctx) {
     // The member limit is already on the stack, the Steam ID is pushed next
-    *reinterpret_cast<int*>(ctx.esp) = hostedMaxPlayers.load();
+    *reinterpret_cast<int*>(ctx.esp) = Multiplayer::hostedMaxPlayers.load();
 }
 
 void connectHostLobbyDetour(SafetyHookContext& ctx) {
@@ -164,11 +180,11 @@ void connectHostLobbyDetour(SafetyHookContext& ctx) {
 }
 
 void checkSteamAdmissionDetour(SafetyHookContext& ctx) {
-    ctx.eip = moduleBaseAddress + (ctx.ecx < static_cast<uint>(hostedMaxPlayers.load()) ? 0x36B139 : 0x36B0F7);
+    ctx.eip = moduleBaseAddress + (ctx.ecx < static_cast<uint>(Multiplayer::hostedMaxPlayers.load()) ? 0x36B139 : 0x36B0F7);
 }
 
 void checkIpAdmissionDetour(SafetyHookContext& ctx) {
-    ctx.eip = moduleBaseAddress + (ctx.ecx < static_cast<uint>(hostedMaxPlayers.load()) ? 0x36B87E : 0x36B7CD);
+    ctx.eip = moduleBaseAddress + (ctx.ecx < static_cast<uint>(Multiplayer::hostedMaxPlayers.load()) ? 0x36B87E : 0x36B7CD);
 }
 
 namespace sdk::Lobby {
@@ -213,6 +229,8 @@ namespace sdk::Lobby {
             &rightDetour, reinterpret_cast<void**>(&pOriginalRight));
         Utils::CreateHook(reinterpret_cast<void*>(moduleBaseAddress + 0x2B7ED0),
             &destroyMenuDetour, reinterpret_cast<void**>(&pOriginalDestroyMenu));
+        Utils::CreateHook(reinterpret_cast<void*>(moduleBaseAddress + 0x2B9370),
+            &netMenuStepDetour, reinterpret_cast<void**>(&pOriginalNetMenuStep));
 
         static SafetyHookMid startServerHook = Utils::CreateMidHook(reinterpret_cast<void*>(moduleBaseAddress + 0x36371E), startServerDetour);
         static SafetyHookMid createLobbyHook = Utils::CreateMidHook(reinterpret_cast<void*>(moduleBaseAddress + 0x36A6F6), createLobbyDetour);
@@ -222,7 +240,7 @@ namespace sdk::Lobby {
         static SafetyHookMid ipAdmissionHook = Utils::CreateMidHook(reinterpret_cast<void*>(moduleBaseAddress + 0x36B7C4), checkIpAdmissionDetour);
 
         if (!pOriginalRefresh || !pOriginalAction || !pOriginalLeft || !pOriginalRight ||
-            !pOriginalDestroyMenu)
+            !pOriginalDestroyMenu || !pOriginalNetMenuStep)
             Multiplayer::FailInitialization();
 
         // Install the allocation hooks before changing the loop limits

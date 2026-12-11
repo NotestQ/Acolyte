@@ -1,6 +1,7 @@
 #include <Acolyte/logger.h>
 #include <Acolyte/utils.h>
 #include <Acolyte/playerclass.h>
+#include <Acolyte/ui.h>
 #include <Vagante/client.h>
 #include <safetyhook.hpp>
 #include <algorithm>
@@ -10,10 +11,17 @@
 #include <filesystem>
 #include <map>
 #include <memory>
+#include <mutex>
 #include <new>
 #include <string>
 #include <vector>
 #include "multiplayer.h"
+#include <extra_storage.h>
+#include <mod_net.h>
+#include <loadout.h>
+#include <save_selections.h>
+
+namespace Extra = sdk::ExtraData::detail;
 
 static uintptr_t moduleBaseAddress = (uintptr_t)GetModuleHandleA(NULL);
 static Logger saveLogger("Acolyte");
@@ -23,8 +31,10 @@ using SaveDestructorFn = void(__thiscall*)(GameSave* saveThis);
 using CaptureSaveFn = void(__thiscall*)(GameSave* saveThis, GameEngine* engine);
 using SaveFileFn = bool(__thiscall*)(GameSave* saveThis, std::string* filename);
 using InitializeSaveFn = void(__thiscall*)(GameSave* saveThis, GameEngine* engine);
+using DebugMessageFn = void(__thiscall*)(Client* client, std::string text);
 static SaveConstructorFn SaveConstructor = nullptr;
 static SaveDestructorFn SaveDestructor = nullptr;
+static DebugMessageFn DebugMessage = reinterpret_cast<DebugMessageFn>(moduleBaseAddress + 0x154760);
 
 // Each extra group of four players goes after the original save data
 struct ExtraFooter {
@@ -32,12 +42,32 @@ struct ExtraFooter {
     uint size;
 };
 
-using ExtraPlayers = std::vector<std::shared_ptr<GameSave>>;
-static ExtraPlayers capturedExtras;
+struct SaveExtras {
+    std::vector<std::shared_ptr<GameSave>> players;
+    Extra::Records modData;
+};
+static SaveExtras capturedExtras;
 static GameSave* capturedOwner = nullptr;
 static unsigned captureOffset = 0;
-static ExtraPlayers* restoringExtras = nullptr;
-static std::map<std::string, ExtraPlayers> loadedExtras;
+static SaveExtras* restoringExtras = nullptr;
+static std::map<std::string, SaveExtras> loadedExtras;
+static std::mutex saveNoticeMutex;
+static std::vector<std::string> saveNotices;
+
+static void ShowSaveNotices(Client* client, Input*) {
+    std::vector<std::string> notices;
+    {
+        std::lock_guard lock(saveNoticeMutex);
+        notices.swap(saveNotices);
+    }
+    for (auto& text : notices) {
+        DebugMessage(client, text);
+        if (client->netMenu && client->netMenu->open) {
+            client->netMenu->overlayDialogString = text;
+            client->netMenu->overlayDialogFrames = 300;
+        }
+    }
+}
 
 static void DestroySave(GameSave* save) {
     SaveDestructor(save);
@@ -62,7 +92,8 @@ void captureExtraSlotsDetour(SafetyHookContext& ctx) {
 CaptureSaveFn pOriginalCaptureSave = nullptr;
 void __fastcall captureAllPlayersDetour(GameSave* saveThis, void*, GameEngine* engine) {
     pOriginalCaptureSave(saveThis, engine);
-    capturedExtras.clear();
+    capturedExtras.players.clear();
+    capturedExtras.modData.clear();
     unsigned lastSlot = (std::min)(static_cast<unsigned>(engine->players.size()), Multiplayer::playerSlots);
     // Only trim empty slots at the end so players keep their indices
     while (lastSlot > 4 && !engine->players[lastSlot - 1])
@@ -71,19 +102,36 @@ void __fastcall captureAllPlayersDetour(GameSave* saveThis, void*, GameEngine* e
     for (captureOffset = 4; captureOffset < lastSlot; captureOffset += 4) {
         auto extra = CreateSave();
         pOriginalCaptureSave(extra.get(), engine);
-        capturedExtras.push_back(std::move(extra));
+        capturedExtras.players.push_back(std::move(extra));
     }
     captureOffset = 0;
-    capturedOwner = saveThis;
+    capturedOwner = nullptr;
+    try {
+        for (unsigned i = 0; i < lastSlot; ++i) {
+            if (!engine->players[i]) continue;
+            auto data = Extra::WriteSavedPlayer(*engine->players[i], engine->players);
+            if (!data.empty()) capturedExtras.modData.emplace(std::to_string(i), std::move(data));
+        }
+    } catch (const std::exception& error) {
+        std::string notice = std::string("Could not save mod data: ") + error.what();
+        saveLogger.LogError(notice);
+        std::lock_guard lock(saveNoticeMutex);
+        saveNotices.push_back(std::move(notice));
+        return;
+    }
+    if (SaveSelections::Write(*saveThis, capturedExtras.players, capturedExtras.modData))
+        capturedOwner = saveThis;
+    else
+        saveLogger.LogError("Couldn't save an unregistered class, background or affinity.");
 }
 
 SaveFileFn pOriginalSaveFile = nullptr;
 static bool WriteExtraPlayers(std::string& mainFile, std::string& extraFile) {
     std::ofstream output(mainFile, std::ios::binary | std::ios::app);
-    uint32_t count = static_cast<uint32_t>(capturedExtras.size());
+    uint32_t count = static_cast<uint32_t>(capturedExtras.players.size());
     output.write(reinterpret_cast<char*>(&count), sizeof(count));
     uint64_t total = sizeof(count);
-    for (auto& extra : capturedExtras) {
+    for (auto& extra : capturedExtras.players) {
         if (!pOriginalSaveFile(extra.get(), &extraFile)) return false;
         std::ifstream input(extraFile, std::ios::binary | std::ios::ate);
         auto length = input.tellg();
@@ -115,24 +163,32 @@ bool __fastcall saveAllPlayersDetour(GameSave* saveThis, void*, std::string* fil
     std::string extraFile = *mainFile + ".players-extra";
     bool saved = pOriginalSaveFile(saveThis, &*mainFile);
     saveThis->m_loadedFileName = destination;
-    if (saved && !capturedExtras.empty())
+    if (saved && !capturedExtras.players.empty())
         saved = WriteExtraPlayers(*mainFile, extraFile);
+    if (saved && !capturedExtras.modData.empty()) {
+        auto data = Extra::Pack(capturedExtras.modData);
+        ExtraFooter footer{{'A', 'C', 'O', 'L', 'D', 'A', 'T', '1'}, static_cast<uint>(data.size())};
+        std::ofstream output(*mainFile, std::ios::binary | std::ios::app);
+        output.write(data.data(), data.size());
+        output.write(reinterpret_cast<char*>(&footer), sizeof(footer));
+        output.close();
+        saved = output.good();
+    }
     // Delete extraFile before moving mainFile, otherwise we could delete another instance's file if it gets the same name
     DeleteFileA(extraFile.c_str());
-    if (saved)
-        saved = MoveFileExA(mainFile->c_str(), destination.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH);
-    DeleteFileA(mainFile->c_str());
-    if (saved) {
-        if (capturedExtras.empty())
-            loadedExtras.erase(destination);
-        else
-            loadedExtras[destination] = capturedExtras;
+    if (!saved || !MoveFileExA(mainFile->c_str(), destination.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+        DeleteFileA(mainFile->c_str());
+        return false;
     }
-    return saved;
+    if (capturedExtras.players.empty() && capturedExtras.modData.empty())
+        loadedExtras.erase(destination);
+    else
+        loadedExtras[destination] = capturedExtras;
+    return true;
 }
 
 SaveFileFn pOriginalLoadFile = nullptr;
-static bool ReadExtraPlayers(std::string& filename, std::string& extractedFile, ExtraPlayers& extras) {
+static bool ReadSaveExtras(std::string& filename, std::string& extractedFile, SaveExtras& extras) {
     std::ifstream input(filename, std::ios::binary | std::ios::ate);
     if (!input) return false;
     auto length = input.tellg();
@@ -141,6 +197,17 @@ static bool ReadExtraPlayers(std::string& filename, std::string& extractedFile, 
     input.seekg(-static_cast<std::streamoff>(sizeof(footer)), std::ios::end);
     input.read(reinterpret_cast<char*>(&footer), sizeof(footer));
     if (!input) return false;
+    // Mod data comes last, the extra player groups have their own footer before it
+    if (std::memcmp(footer.magic, "ACOLDAT1", 8) == 0) {
+        if (footer.size > static_cast<uint64_t>(length) - sizeof(footer)) return false;
+        length -= static_cast<std::streamoff>(sizeof(footer)) + footer.size;
+        input.seekg(length);
+        std::string bytes(footer.size, '\0');
+        if (!input.read(bytes.data(), bytes.size()) || !Extra::Unpack(bytes, extras.modData)) return false;
+        if (length < static_cast<std::streamoff>(sizeof(footer))) return true;
+        input.seekg(length - static_cast<std::streamoff>(sizeof(footer)));
+        if (!input.read(reinterpret_cast<char*>(&footer), sizeof(footer))) return false;
+    }
     bool legacy = std::memcmp(footer.magic, "VME8SAVE", 8) == 0;
     if (!legacy && std::memcmp(footer.magic, "VMEPSAVE", 8) != 0) return true;
     if (!footer.size || footer.size > static_cast<uint64_t>(length) - sizeof(footer)) return false;
@@ -171,7 +238,7 @@ static bool ReadExtraPlayers(std::string& filename, std::string& extractedFile, 
         if (!output) return false;
         auto extra = CreateSave();
         if (!pOriginalLoadFile(extra.get(), &extractedFile)) return false;
-        extras.push_back(std::move(extra));
+        extras.players.push_back(std::move(extra));
     }
     return remaining == 0;
 }
@@ -187,19 +254,29 @@ bool __fastcall loadAllPlayersDetour(GameSave* saveThis, void*, std::string* fil
     bool loaded = CopyFileA(source.c_str(), mainFile->c_str(), FALSE);
     if (loaded)
         loaded = pOriginalLoadFile(saveThis, &*mainFile);
-    ExtraPlayers extras;
+    SaveExtras extras;
+    std::string selectionError;
     if (loaded) {
         saveThis->m_loadedFileName = source;
-        loaded = ReadExtraPlayers(*mainFile, extractedFile, extras);
+        loaded = ReadSaveExtras(*mainFile, extractedFile, extras) &&
+            SaveSelections::Read(*saveThis, extras.players, extras.modData, selectionError);
     }
     DeleteFileA(extractedFile.c_str());
     DeleteFileA(mainFile->c_str());
     if (!loaded) {
-        saveLogger.LogError("Could not load players from " + source);
+        if (selectionError.empty())
+            saveLogger.LogError("Could not load players from " + source);
+        else {
+            auto notice = std::filesystem::path(source).filename().string() + ": " + selectionError;
+            saveLogger.LogError(notice);
+            std::lock_guard lock(saveNoticeMutex);
+            if (std::find(saveNotices.begin(), saveNotices.end(), notice) == saveNotices.end())
+                saveNotices.push_back(std::move(notice));
+        }
         loadedExtras.erase(source);
         return false;
     }
-    if (extras.empty())
+    if (extras.players.empty() && extras.modData.empty())
         loadedExtras.erase(source);
     else
         loadedExtras[source] = std::move(extras);
@@ -211,13 +288,20 @@ void checkLobbySaveDetour(SafetyHookContext& ctx) {
     Client* client = *reinterpret_cast<Client**>(ctx.ebp - 0x8C);
     if (!client->gameEngine.networked) return;
 
-    // Don't offer saves with modded classes or extra players in a vanilla lobby
+    // Hide saves with mod data or extra players in a vanilla lobby
     // Client::loadGameSaveData checks AL before adding the save to the list
     auto& save = client->gameSave;
     for (auto& player : save.m_playerData) {
-        if (player.playerClass > NUM_PLAYER_CLASSES) {
+        if (player.playerClass == NUM_PLAYER_CLASSES) continue;
+        if (player.playerClass > NUM_PLAYER_CLASSES || player.bg >= NUM_BACKGROUNDS) {
             ctx.eax = 0;
             return;
+        }
+        for (auto& affinity : player.affinities) {
+            if (affinity.affinityType >= NUM_AFFINITY_TYPES) {
+                ctx.eax = 0;
+                return;
+            }
         }
     }
     if (loadedExtras.contains(save.m_loadedFileName)) ctx.eax = 0;
@@ -227,15 +311,28 @@ InitializeSaveFn pOriginalInitializeSave = nullptr;
 void __fastcall initializeAllPlayersDetour(GameSave* saveThis, void*, GameEngine* engine) {
     // The load menu copies GameSave, use the filename to find the extra players
     auto found = loadedExtras.find(saveThis->m_loadedFileName);
+    auto previousExtras = restoringExtras;
     restoringExtras = found == loadedExtras.end() ? nullptr : &found->second;
+    bool wasRestoring = restoringLoadout;
+    restoringLoadout = true;
+    ModNet::BeginRun(*engine);
     pOriginalInitializeSave(saveThis, engine);
-    restoringExtras = nullptr;
+    restoringLoadout = wasRestoring;
+    restoringExtras = previousExtras;
+    found = loadedExtras.find(saveThis->m_loadedFileName);
+    if (found == loadedExtras.end() || found->second.modData.empty()) return;
+    auto& data = found->second.modData;
+    for (size_t i = 0; i < engine->players.size(); ++i) {
+        auto slot = data.find(std::to_string(i));
+        if (slot != data.end() && engine->players[i])
+            Extra::ReadSavedPlayer(*engine->players[i], slot->second, engine->players);
+    }
 }
 
-static GameSave::PlayerData* ExtraRecord(unsigned slot) {
+static PlayerData* ExtraRecord(unsigned slot) {
     unsigned group = slot / 4 - 1;
-    if (!restoringExtras || group >= restoringExtras->size()) return nullptr;
-    auto save = (*restoringExtras)[group].get();
+    if (!restoringExtras || group >= restoringExtras->players.size()) return nullptr;
+    auto save = restoringExtras->players[group].get();
     return &save->m_playerData[slot % 4];
 }
 
@@ -265,6 +362,7 @@ void restoreExtraInventoryDetour(SafetyHookContext& ctx) {
 
 namespace Multiplayer {
     bool InitSaves() {
+        sdk::UI::OnStep.connect(&ShowSaveNotices);
         SaveConstructor = reinterpret_cast<SaveConstructorFn>(moduleBaseAddress + 0x14A880);
         SaveDestructor = reinterpret_cast<SaveDestructorFn>(moduleBaseAddress + 0x14AB20);
 

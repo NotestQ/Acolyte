@@ -182,7 +182,7 @@ struct Item: public Entity {
     bool artifact;
     bool droppable;
     ItemType itemType;
-    std::vector<ItemAttribute> attributes;
+    std::vector<ItemAttribute*> attributes;
     bool resolvingBackInBounds;
     int collidingObstacles;
     int prevCollidingObstacles;

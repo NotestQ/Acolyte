@@ -2,6 +2,7 @@
 #include <Vagante/graphic.h>
 #include <Vagante/forward.h>
 #include <Vagante/net.h>
+#include <Vagante/misc.h>
 #include <tuple>
 #include <map>
 #include <stack>
@@ -79,6 +80,102 @@ struct GuiCursor {
     GuiElement* target;
     Sprite selectHoverSprite;
     Sprite selectGrabSprite;
+};
+
+enum MainMenuFadeTarget {
+    FADE_START,
+    FADE_NETMENU,
+    FADE_PROGRESSION,
+    FADE_CREDITS
+};
+
+struct SceneDoodad {
+    sf::Vector2<float> pos;
+    uint type;
+    Sprite* sprite;
+};
+
+struct MainMenu {
+    sf::RenderWindow* window;
+    Input* input;
+    sf::View view;
+    ConfigGui* configGui;
+    NetMenu* netMenu;
+    std::vector<bool> directionPressedThisFrame;
+    sf::Vector2<float> mousePos;
+    int mouseMovedTimer;
+    int frame;
+    float moveRate;
+    float movePos;
+    float cloudMovePos;
+    bool open;
+    bool hasFocus;
+    bool fadingOut;
+    MainMenuFadeTarget fadingOutTarget;
+    bool readyToStartGame;
+    bool doOpenProgressionGui;
+    bool doViewCredits;
+    int animateOutTimer;
+    int animateOutTime;
+    GuiButton* newGameButton;
+    GuiButton* onlineButton;
+    GuiButton* exitButton;
+    GuiButton* optionsButton;
+    GuiButton* unlocksButton;
+    GuiButton* creditsButton;
+    std::vector<GuiElement*> guiElements;
+    std::vector<SceneDoodad> sceneDoodads;
+    uint cursorIndex;
+    GuiCursor guiCursor;
+    Sprite skySprite;
+    Sprite skyStarsSprite;
+    Sprite moonSprite;
+    Sprite groundSprite;
+    Sprite cloudSprite;
+    Sprite mountainSprite;
+    Sprite treeLineSprite1;
+    Sprite foregroundSprite;
+    Sprite caravanSprite;
+    Sprite signpostSprite;
+    Sprite titleSprite;
+    float titlePos;
+    float titleVel;
+    float buttonAlpha;
+    int fadeInTimer;
+    int introTimer;
+    int afterIntroTimer;
+    bool skipIntro;
+    bool fadeInCaravan;
+    bool caravanBump;
+    int titleTimer;
+    Tween smoothCaravanTween;
+    float caravanPosition;
+    float targetCaravanPosition;
+    float caravanSpeed;
+};
+
+struct GuiServerMember {
+    CSteamID id;
+    sf::Texture* texture;
+    bool keepAlive;
+};
+
+struct GuiServerDetails: public GuiElement {
+    SteamEventCallback m_personaStateChange;
+    bool doAction;
+    bool joinable;
+    bool customWorld;
+    std::string serverName;
+    std::string currentLevel;
+    std::string status;
+    int numPlayers;
+    int maxPlayers;
+    CSteamID lobbySteamID;
+    std::vector<GuiServerMember> lobbyMembers;
+    Sprite* countryFlagSprite;
+    std::string countryCode;
+    GuiButton* joinButton;
+    bool doKeepAlive;
 };
 
 struct PlayerCustomizeMenu {
@@ -306,20 +403,20 @@ struct ProgressionGui {
     int prevProgressionPoints;
 };
 
-struct GameGui {
-    struct GoldPiece {
-        float x;
-        float y;
-        int frame;
-    };
+struct GoldPiece {
+    float x;
+    float y;
+    int frame;
+};
 
+struct GameGui {
     uint frame;
     Sprite goldFontSprite;
     Sprite goldBannerSprite;
     Sprite goldCoinSprite;
     Sprite gamepadSprite;
     Sprite keyboardSprite;
-    std::vector<GameGui::GoldPiece> goldPieces;
+    std::vector<GoldPiece> goldPieces;
     int shakePurse;
     int spawnedGoldTimer;
     int justPickedUpGoldTimer;

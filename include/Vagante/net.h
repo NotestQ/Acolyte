@@ -102,9 +102,51 @@ struct WeaponNetSwingMeta {
     bool godFist;
 };
 
-struct Rpc {};
+struct RpcBossShadowKnightLifesteal {
+    int netId;
+    float lifeStealAmount;
+};
 
-struct LightEvent {};
+struct RpcThiefSetSteal {
+    int netId;
+};
+
+struct RpcInflictStatusEffectOnUnit {
+    int netIdTarget;
+    int netIdInstigator;
+    uint statusType;
+    int duration;
+    float strength;
+};
+
+struct RpcGrabPlayerEvent {
+    int netIdPlayer;
+    int netIdGrabber;
+};
+
+union RpcData {
+    RpcBossShadowKnightLifesteal bossShadowKnightLifesteal;
+    RpcThiefSetSteal thiefSetSteal;
+    RpcInflictStatusEffectOnUnit inflictStatusEffectOnUnit;
+    RpcGrabPlayerEvent grabPlayerEvent;
+};
+
+struct Rpc {
+    RpcType type;
+    RpcData data;
+};
+
+struct LightEvent {
+    LightEventType type;
+    int tx;
+    int ty;
+    int tw;
+    int th;
+    float cx;
+    float cy;
+    float radius;
+    bool explore;
+};
 
 // Steam IDs are byte-aligned in the game's network structures.
 #pragma pack(push, 1)
@@ -121,6 +163,11 @@ struct SteamCallback {
 
 struct SteamCallResult: public SteamCallback {
     ulong64 handle;
+    void* object;
+    void* function;
+};
+
+struct SteamEventCallback: public SteamCallback {
     void* object;
     void* function;
 };

@@ -13,6 +13,7 @@ namespace sf {
     struct RenderWindow;
     struct Window;
     struct Font;
+    struct Shader;
     struct TcpSocket;
 
     enum PrimitiveType {
@@ -51,10 +52,10 @@ namespace sf {
 
     template <typename T>
     struct Rect {
-        T* left;
-        T* top;
-        T* width;
-        T* height;
+        T left;
+        T top;
+        T width;
+        T height;
     };
 
     struct Color {
@@ -62,6 +63,12 @@ namespace sf {
         uchar g;
         uchar b;
         uchar a;
+    };
+
+    struct Glyph {
+        float advance;
+        Rect<float> bounds;
+        Rect<int> textureRect;
     };
 
     struct Vertex {
@@ -134,7 +141,27 @@ namespace sf {
 
     struct alignas(8) RenderTexture { char padding[0x208]; };
 
-    struct RenderStates { char padding[0x60]; };
+    struct BlendMode {
+        enum Factor {
+            Zero, One, SrcColor, OneMinusSrcColor, DstColor, OneMinusDstColor,
+            SrcAlpha, OneMinusSrcAlpha, DstAlpha, OneMinusDstAlpha
+        };
+        enum Equation { Add, Subtract, ReverseSubtract };
+
+        Factor colorSrcFactor;
+        Factor colorDstFactor;
+        Equation colorEquation;
+        Factor alphaSrcFactor;
+        Factor alphaDstFactor;
+        Equation alphaEquation;
+    };
+
+    struct RenderStates {
+        BlendMode blendMode;
+        Transform transform;
+        Texture* texture;
+        Shader* shader;
+    };
     namespace Keyboard {
         enum Key {
             Unknown = -1,

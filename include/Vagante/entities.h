@@ -28,8 +28,36 @@ struct SpriteEntityInterface {
     std::string m_paletteName;
 };
 
+struct StatusEffectVTable {
+    void* (__thiscall* destroy)(StatusEffect* effect, uint flags);
+};
+
 struct StatusEffect {
-    char padding[0x214];
+    StatusEffectVTable* vtable;
+    StatusEffectType statusType;
+    bool unique;
+    bool die;
+    Sprite sprite;
+    std::string name;
+    std::string description;
+    std::weak_ptr<Unit> unit;
+    std::shared_ptr<Entity> instigator;
+    bool positive;
+    int duration;
+    float strength;
+    int durationTimer;
+    int activeTimer;
+    int tickOffset;
+    float targetX;
+    float targetY;
+    float x;
+    float y;
+    float alpha;
+    int dieTimer;
+    bool lastUntilExitLevel;
+    bool lastsForever;
+    bool causedByBerserkBlood;
+    uchar originalEntityFactionIndex;
 };
 
 struct EntityState {
@@ -198,8 +226,7 @@ struct Unit: public Entity {
     bool frozenLandedDown;
 };
 
-struct alignas(8) SpellEntity {
-    char padding[0x1f8];
+struct alignas(8) SpellEntity : public Entity {
     float rotation;
     int minDamage;
     int maxDamage;
@@ -286,8 +313,45 @@ struct alignas(8) SpellEntity {
     float cultistProjectilesMaxRadius;
     std::weak_ptr<Unit> targetUnit;
 };
-struct alignas(8) Floater {
-    char padding[0x358];
+
+struct Monster: public Unit, public RetargetManagerInterface {
+    int goldDropMin;
+    int goldDropMax;
+    int expPoints;
+    int deadFrames;
+    float healthScaleFactor;
+    float damageScaleFactor;
+    int champion;
+    bool dropsLoot;
+    bool newGamePlus;
+    bool summonTeleporting;
+    bool summonTeleportingIn;
+    sf::Vector2<float> summonTeleportInDestination;
+    std::shared_ptr<Unit> summoner;
+    bool m_processingPathRequest;
+    bool m_processingRetargetRequest;
+};
+
+struct Mimic: public Monster {
+    Sprite idleSprite;
+    Sprite transformSprite;
+    Sprite activeSprite;
+    Sprite hurtSprite;
+    Sprite* currSprite;
+    bool activated;
+    bool angry;
+    std::vector<std::shared_ptr<Item>> contents;
+    int lifeTime;
+    int lifeTimer;
+    int minDamage;
+    int maxDamage;
+    int attackTimer;
+    uint hurtFrames;
+    bool jumpedLeft;
+    bool jumping;
+};
+
+struct Floater: public Monster {
     Sprite sprFlying;
     Sprite sprAttacking;
     Sprite* currSprite;
@@ -297,11 +361,37 @@ struct alignas(8) Floater {
     uint lifespan;
     uint attackFrames;
 };
-struct alignas(8) Wisp {
-    char padding[0x540];
+
+struct Wisp: public Monster {
+    float summonTheta;
+    float summonMag;
+    int summonLife;
+    bool summonOrbit;
+    float actualSummonTheta;
+    float actualSummonMag;
+    std::weak_ptr<Unit> summonParent;
+    Sprite sprite;
+    bool aggro;
+    int stunTimer;
+    int minDamage;
+    int maxDamage;
+    int frame;
+    int hurtTimer;
+    int explodeDelayTimer;
+    WispType wispType;
+    uint deadFrames;
+    float r;
+    float g;
+    float b;
 };
-struct alignas(8) ManaOrb {
-    char padding[0x3a8];
+
+struct ManaOrb: public Entity {
+    ManaOrbType orbType;
+    Sprite sprOrb;
+    std::weak_ptr<Unit> parent;
+    bool chasingParent;
+    float colorModulation;
+    uint frames;
 };
 
 struct Doodad : public Unit {
@@ -343,12 +433,154 @@ struct Doodad : public Unit {
     bool touchingPlayer;
 };
 
-struct alignas(8) ManEatingPlant {
-    char padding[0xbe8];
+struct StemSegment {
+    sf::Vector2<float> pos;
 };
 
-struct alignas(8) Projectile {
-    char padding[0x3c8];
+struct ManEatingPlant: public Monster {
+    bool isHead;
+    bool isBossChild;
+    int deathTimer;
+    int spitOutCooldownTimer;
+    bool alert;
+    std::weak_ptr<ManEatingPlant> head;
+    std::weak_ptr<ManEatingPlant> base;
+    int frame;
+    uint noticeFrames;
+    uint persistFrames;
+    float facingAngle;
+    float facingAngleVel;
+    std::weak_ptr<BossSpriggan> bossParent;
+    std::weak_ptr<Unit> victim;
+    int eatingVictimFrames;
+    int damageTakenWhileEatingVictim;
+    float victimRelativePosMag;
+    int victimZIndex;
+    bool victimDoesCollideLevel;
+    uint attackCooldown;
+    uint projectileAttackCooldown;
+    uint projectileAttackPrep;
+    std::vector<StemSegment> stem;
+    bool stemSettled;
+    int stemSettleFrames;
+    sf::Vector2<float> headRestOffset;
+    sf::Vector2<float> headRestOffsetDeltaDir;
+    float moveRadius;
+    float moveAccel;
+    float headRotateSpeed;
+    uint targetUnreachableFrames;
+    bool readyToEat;
+    Sprite sprHeadIdle;
+    Sprite sprHeadReady;
+    Sprite sprHeadEat;
+    Sprite sprBase;
+    Sprite sprStem;
+    Sprite* currSprite;
+    float clientsideFacingAngle;
+    bool clientHurtVictim;
+};
+
+struct BoomerangEcho {
+    sf::Vector2<float> position;
+    float rotation;
+    uint frames;
+};
+
+struct Projectile: public Entity {
+    ProjectileType projectileType;
+    int damage;
+    DamageType damageType;
+    int penetrateCount;
+    int penetrateDepth;
+    int bounceCount;
+    int maxBounces;
+    float knockback;
+    float elementalDmgAccumulationFire;
+    float elementalDmgAccumulationIce;
+    float elementalDmgAccumulationElec;
+    bool electrifiesWater;
+    float castStrength;
+    bool shadow;
+    float prevDx;
+    bool stuck;
+    std::shared_ptr<Unit> unitStuckTo;
+    int deathTime;
+    int deathTimer;
+    int staticTimer;
+    sf::Vector2<float> stuckOffset;
+    bool switchedToDeadStuckOffset;
+    bool noGravity;
+    bool bright;
+    bool avoidant;
+    bool breakOnContact;
+    std::shared_ptr<Entity> target;
+    std::shared_ptr<Entity> source;
+    sf::Vector2<float> targetPosition;
+    float accelToMag;
+    sf::Vector2<float> accelTo;
+    bool preventSpawnCollisions;
+    std::shared_ptr<Item> storedItem;
+    bool emberPillarFormation;
+    bool emitEmbers;
+    sf::Vector2<int> solidTile;
+    sf::Vector2<int> openTile;
+    bool rotateClockwise;
+    bool extraExplosive;
+    std::shared_ptr<Entity> instigator;
+    std::shared_ptr<Unit> thrower;
+    std::set<std::shared_ptr<Entity>> m_excludedTargets;
+    std::shared_ptr<Entity> m_overrideTarget;
+    float m_targetRange;
+    Sprite* sprite;
+    std::shared_ptr<Item> potion;
+    float angle;
+    float angleWobbleAmount;
+    float speed;
+    float scale;
+    bool facingLeft;
+    bool stickable;
+    std::set<std::shared_ptr<Unit>> penetratedUnits;
+    bool projectilePredicted;
+    bool predictedStateSaved;
+    bool stuckFacingLeft;
+    bool stuckTargetFacingLeft;
+    float stuckAngle;
+    uint frameCount;
+    float maxVelocity;
+    bool hitSomething;
+    uint lifeTime;
+    uint lifeTimer;
+    int landedTimer;
+    bool fastDeath;
+    bool superFireball;
+    float travelledDistance;
+    std::vector<int> elecDamagePerFrame;
+    std::set<std::shared_ptr<Entity>> spawnedOn;
+    float spawnedSpeed;
+    sf::Vector2<float> spawnedVel;
+    std::vector<sf::Vector2<float>> prevPositions;
+    std::vector<float> prevAngles;
+    std::shared_ptr<SpecialEffect> lightningEffect;
+    std::set<std::shared_ptr<Entity>> hitEntities;
+    std::pair<int, int> stuckToTile;
+    bool boomerangCompletedRotation;
+    float rotationSpeed;
+    bool retrieveArrow;
+    bool justHitSomething;
+    bool clientStickToUnit;
+    bool swordLaserPunchSprite;
+    bool enchanted;
+    std::vector<BoomerangEcho> boomerangEchos;
+    sf::VertexArray vertexArray;
+    bool explodeOnKill;
+    bool critical;
+    std::shared_ptr<ESound> loopSound;
+    int elecArcDamage;
+    std::weak_ptr<SpellEntity> swarmTarget;
+    sf::Vector2<float> swordLaserSpriteOffset;
+    sf::Vector2<float> iceBoltBombStartPosition;
+    float iceBoltBombTravelDistance;
+    uint explosionBallIdleFrames;
 };
 
 struct SpeechBubble : public Entity {
@@ -372,32 +604,33 @@ struct VFont {
     int characterHeight;
     int wBias;
     sf::Texture* texture;
+    std::string sourceImageFileName;
+};
+
+struct HealingPlayerState {
+    std::shared_ptr<Player> player;
+    bool healing;
+    int extraHealingAmount;
+};
+
+struct ItemSacrifice {
+    std::weak_ptr<Item> item;
+    int timer;
+    float originalX;
+    float originalY;
+    int healAmount;
+};
+
+struct FoodToBeCooked {
+    std::weak_ptr<Entity> sacrifice;
+    ItemType itemFood;
+    std::weak_ptr<Player> owner;
+    int timer;
+    float originalX;
+    float originalY;
 };
 
 struct Bonfire: public Entity {
-    struct HealingPlayerState {
-        std::shared_ptr<Player> player;
-        bool healing;
-        int extraHealingAmount;
-    };
-
-    struct ItemSacrifice {
-        std::weak_ptr<Item> item;
-        int timer;
-        float originalX;
-        float originalY;
-        int healAmount;
-    };
-
-    struct FoodToBeCooked {
-        std::weak_ptr<Entity> sacrifice;
-        ItemType itemFood;
-        std::weak_ptr<Player> owner;
-        int timer;
-        float originalX;
-        float originalY;
-    };
-
     uint frame;
     uint effectCounter;
     uint netEffectCounter;
@@ -406,10 +639,10 @@ struct Bonfire: public Entity {
     Sprite sprLit;
     Sprite* currSprite;
     int bonfireLevel;
-    std::vector<Bonfire::HealingPlayerState> healingPlayers;
+    std::vector<HealingPlayerState> healingPlayers;
     ParticlePool fireParticles;
-    std::vector<Bonfire::ItemSacrifice> sacrificeItems;
-    std::vector<Bonfire::FoodToBeCooked> cookingFoods;
+    std::vector<ItemSacrifice> sacrificeItems;
+    std::vector<FoodToBeCooked> cookingFoods;
 };
 
 struct Fairy: public Unit {
@@ -449,7 +682,39 @@ struct Familiar;
 struct PetDog;
 struct Grapple;
 struct Chest;
-struct Shop;
+struct ShopKeeper;
+struct Door;
+struct Shop: public Entity {
+    int goldEarned;
+    int shopInventorySize;
+    int toolTipDisplayTimer;
+    float priceModifier;
+    Sprite selectSprite;
+    float selectPos;
+    bool facingLeft;
+    std::shared_ptr<ShopKeeper> shopKeeper;
+    std::shared_ptr<Door> shopDoor;
+    std::vector<std::shared_ptr<Item>> items;
+    std::vector<std::shared_ptr<Item>> linkedItems;
+    std::vector<std::shared_ptr<Doodad>> pedestals;
+    std::vector<int> netItemIds;
+    int itemIndex;
+    bool leftHeld;
+    bool rightHeld;
+    bool prevLeftHeld;
+    bool prevRightHeld;
+    bool netCanShop;
+    bool initialized;
+    std::vector<std::pair<std::string, std::string>> itemHints;
+    std::vector<std::shared_ptr<Player>> activePlayers;
+    bool movingItem;
+    std::shared_ptr<Item> targetItem;
+    int itemStock;
+    int itemsSold;
+    sf::Vector2<float> itemInfoPosition;
+    sf::Vector2<float> itemsOffset;
+    Sprite bitmapFontSprite;
+};
 struct Shrine;
 struct LoadSavePoint;
 struct Checkpoint;
@@ -475,29 +740,57 @@ struct Teleportal;
 struct ExitDestination;
 struct Sign;
 struct Thief;
-struct Monster: public Unit, public RetargetManagerInterface {
-    int goldDropMin;
-    int goldDropMax;
-    int expPoints;
-    int deadFrames;
-    float healthScaleFactor;
-    float damageScaleFactor;
-    int champion;
-    bool dropsLoot;
-    bool newGamePlus;
-    bool summonTeleporting;
-    bool summonTeleportingIn;
-    sf::Vector2<float> summonTeleportInDestination;
-    std::shared_ptr<Unit> summoner;
-    bool m_processingPathRequest;
-    bool m_processingRetargetRequest;
-};
-
 struct Platform;
 
-struct Affinity;
+struct AffinityVTable {
+    void* (__thiscall* destroy)(Affinity* affinityThis, uint flags);
+    void (__thiscall* initSkillStrings)(Affinity* affinityThis);
+    void (__thiscall* levelUp)(Affinity* affinityThis, AffinityAttributes* attributes);
+    int (__thiscall* getStat)(Affinity* affinityThis);
+};
+
+struct Affinity {
+    AffinityVTable* vtable;
+    AffinityType affinityType;
+    int stat;
+    std::string name;
+    uint level;
+    uint prevLevel;
+    uint maxLevel;
+    bool classAffinity;
+    std::vector<std::string> skillNames;
+    std::vector<std::string> skillDescriptions;
+    Sprite iconSprite;
+    GuiTextContainer* textContainer;
+    int levelUpEffectTimer;
+};
+
 struct Skill {
-    char padding[0x72c];
+    bool equipped;
+    bool inQuickSlot;
+    SkillType skillType;
+    std::string name;
+    std::string description;
+    bool hasCastTarget;
+    int coolDown;
+    int coolDownTimer;
+    int duration;
+    uint castTime;
+    uint castIncompleteTime;
+    uint castCooldownTime;
+    Sprite sprite;
+    Sprite selectSprite;
+    Sprite iconEquipSprite;
+    GuiTextContainer textContainer;
+    float range;
+    int spellTier;
+    int baseMaxCharges;
+    int charges;
+    VFont* tinyFont;
+    uint m_level;
+    int m_baseDamageMin;
+    int m_baseDamageMax;
+    bool m_isAttackSkill;
 };
 struct AffinityAttributes {
     bool canRoll;
@@ -553,8 +846,6 @@ struct AffinityAttributes {
     int canDivineWeapon;
     int divineWeaponShield;
     int holySecondChance;
-    int canHolyLight;
-    int canHolyLightAttack;
     bool petCanRegenerate;
     bool petDealsThrowDamage;
     bool petBouncy;
@@ -607,8 +898,48 @@ struct AffinityAttributes {
     int luckPerkOne;
     int luckPerkTwo;
 };
+struct QuickSlot {
+    std::weak_ptr<Item> item;
+};
+
+struct NetItemEvent {
+    ushort netItemEventId;
+    bool equip;
+    bool unequip;
+    std::shared_ptr<Item> item;
+    std::shared_ptr<Item> targetItem;
+    bool cancel;
+    std::vector<bool> acked;
+};
+
 struct Inventory {
-    char padding[0x348];
+    Sprite selectCornerSprite;
+    sf::Sprite selectArrowSprite;
+    std::weak_ptr<Player> player;
+    sf::Vector2<int> toBeMoved;
+    sf::Vector2<float> equipmentLocation;
+    ItemType currAmmoType;
+    int netAmmoItemId;
+    sf::Vector2<int> cursor;
+    bool movingItem;
+    bool doClose;
+    std::vector<NetItemEvent> netItemEvents;
+    ushort netItemEventCurrId;
+    std::map<ushort, bool> clientSideProcessedNetItemEvents;
+    uint autoOrganizeFrames;
+    sf::Vector2<int> usingItemOnItemOrigin;
+    bool usingItemOnItem;
+    float useItemBobEffect;
+    float useItemArrowEffect;
+    std::shared_ptr<Item>** items;
+    std::shared_ptr<Item> unarmedItem;
+    std::vector<std::shared_ptr<Item>> equipment;
+    std::vector<QuickSlot> meleeWeapons;
+    std::vector<QuickSlot> rangedWeapons;
+    uint currMeleeWeaponIndex;
+    uint currRangeWeaponIndex;
+    std::shared_ptr<Item> currMeleeItem;
+    std::shared_ptr<Item> currRangeItem;
 };
 struct Background {
     BackgroundType	type;
@@ -635,8 +966,7 @@ struct Player: public Unit {
     uint playerClass;
     bool randomizedClass;
     bool canGrapple;
-    short padding; // Also don't know if this should be here, but we need to pad for isSkeleton.
-    /*std::vector<bool>*/char hasRuneOrb[16]; // TODO: Downgrade MSVC or make a helper to deal with this
+    std::vector<bool> hasRuneOrb;
     uchar playerIndex;
     int palette;
     bool disconnected;
@@ -769,7 +1099,9 @@ struct Player: public Unit {
     int cursedSuperSpeed;
     bool onWall;
     AffinityAttributes attributes;
-    bool didWallJump; // Unsure if this should be here, but we need some padding before cursedGodBlessing
+    bool didWallJump;
+    int canGrabWalls;
+    int cursedGrabWalls;
     int throwsHard;
     int throwsWeak;
     int goldCollector;
@@ -1127,7 +1459,7 @@ struct Player: public Unit {
     std::vector<sf::Vector2<float>> godfistEffectOffsets;
     float clientSideGodFistEffectProgress;
     float attacksPerSecond;
-    /*std::vector<bool>*/char attackHistoryBuffer[16];
+    std::vector<bool> attackHistoryBuffer;
     int outOfCombatFrames;
 };
 

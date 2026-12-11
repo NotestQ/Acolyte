@@ -7,17 +7,17 @@ struct CollisionBucket {
     std::vector<std::shared_ptr<Entity>> entityList;
 };
 
-struct GameEngine {
-    struct AltLevel {
-        Level* level;
-        std::vector<std::shared_ptr<Entity>> entities;
-    };
+struct AltLevel {
+    Level* level;
+    std::vector<std::shared_ptr<Entity>> entities;
+};
 
+struct GameEngine {
     PlayerCustomizeMenu playerCustomizeMenu;
     ItemGenerator itemGenerator;
     LevelGenerator levelGenerator;
     RoomDatabase* customRoomDatabase;
-    std::vector<GameEngine::AltLevel*> altLevels;
+    std::vector<AltLevel*> altLevels;
     std::vector<std::shared_ptr<PlayerMenu>> playerMenus;
     std::vector<std::shared_ptr<Grave>> graves;
     std::vector<std::shared_ptr<Entity>> entities;

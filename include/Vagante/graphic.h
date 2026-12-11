@@ -24,6 +24,8 @@ struct Sprite: public sf::Transformable {
     int rows;
     int cols;
     bool tileProcessed;
+    bool textureIsMask;
+    bool textureIsMaskOutline;
     std::string m_textureName;
     std::string m_paletteGroupName;
     std::string m_paletteName;
@@ -38,18 +40,18 @@ struct FancyText {
     float overflow;
 };
 
-struct GuiElement {
-    struct VTable {
-        void* (__thiscall* destroy)(GuiElement* elementThis, uint flags);
-        void (__thiscall* action)(GuiElement* elementThis, bool down);
-        void (__thiscall* mouseAction)(GuiElement* elementThis, int x, int y, bool down, bool leftButton);
-        void (__thiscall* step)(GuiElement* elementThis, int mouseX, int mouseY);
-        void (__thiscall* afterStep)(GuiElement* elementThis, bool leftHeld, bool rightHeld);
-        void (__thiscall* draw)(GuiElement* elementThis, sf::RenderTarget* target);
-        void (__thiscall* setOffset)(GuiElement* elementThis, float x, float y);
-    };
+struct GuiElementVTable {
+    void* (__thiscall* destroy)(GuiElement* elementThis, uint flags);
+    void (__thiscall* action)(GuiElement* elementThis, bool down);
+    void (__thiscall* mouseAction)(GuiElement* elementThis, int x, int y, bool down, bool leftButton);
+    void (__thiscall* step)(GuiElement* elementThis, int mouseX, int mouseY);
+    void (__thiscall* afterStep)(GuiElement* elementThis, bool leftHeld, bool rightHeld);
+    void (__thiscall* draw)(GuiElement* elementThis, sf::RenderTarget* target);
+    void (__thiscall* setOffset)(GuiElement* elementThis, float x, float y);
+};
 
-    VTable* vtable;
+struct GuiElement {
+    GuiElementVTable* vtable;
     bool hover;
     GuiElementType type;
     sf::Vector2<float> cursorOffset;

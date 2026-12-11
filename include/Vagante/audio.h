@@ -1,6 +1,8 @@
 #pragma once
+#include <Vagante/sfml.h>
+#include <string>
 
-struct ESoundBuffer {
+struct alignas(8) ESoundBuffer {
     char padding[0x28];
     float sourceRandomPitchModifier;
     float sourceVolumeModifier;

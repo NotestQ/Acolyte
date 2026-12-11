@@ -4,6 +4,7 @@
 #include <Acolyte/player.h>
 #include <Vagante/entities.h>
 #include <sdk_registry.h>
+#include <gameplay_patches.h>
 #include <safetyhook.hpp>
 
 #include <Acolyte/item.h>
@@ -37,9 +38,26 @@ void setLevelDetour(SafetyHookContext& ctx) {
 	sdk::Player::OnLevelSet(player);
 }
 
+void removeSkeletonSkillDetour(SafetyHookContext& ctx) {
+	Player* player = reinterpret_cast<Player*>(ctx.esi);
+	// swapPlayerToSkeleton adds it last, the class might already have its own
+	for (int i = static_cast<int>(player->skills.size()) - 1; i >= 0; i--) {
+		if (player->skills[i]->skillType != THROW_BONE) continue;
+		ctx.edi = i;
+		ctx.eip = moduleBaseAddress + 0x2FD1E7;
+		return;
+	}
+}
+
 sdk::Player::UpdateStatsFn pOriginalUpdateStats = nullptr;
 void __fastcall updateStatsDetour(::Player* playerThis, void*, bool param_1, bool clientOverride) {
+	using sdk::detail::PatchPoint;
+	if (!HasGameplayPatches(PatchPoint::RecalculateStatsPrefix, PatchPoint::RecalculateStatsPostfix))
+		return pOriginalUpdateStats(playerThis, NULL, param_1, clientOverride);
+	sdk::StatsUpdate update{*playerThis};
+	Dispatch(PatchPoint::RecalculateStatsPrefix, update);
 	pOriginalUpdateStats(playerThis, NULL, param_1, clientOverride);
+	Dispatch(PatchPoint::RecalculateStatsPostfix, update);
 }
 
 namespace sdk::Player {
@@ -66,6 +84,7 @@ namespace sdk::Player {
 		static SafetyHookMid addNetworkedPlayerHook = safetyhook::create_mid(reinterpret_cast<void*>(moduleBaseAddress + 0x1573f2), addNetworkedPlayerDetour); // After line 2027
 		static SafetyHookMid setLevelHookRet1 = safetyhook::create_mid(reinterpret_cast<void*>(moduleBaseAddress + 0x2C7EA8), setLevelDetour); // After line 1276
 		static SafetyHookMid setLevelHookRet2 = safetyhook::create_mid(reinterpret_cast<void*>(moduleBaseAddress + 0x2C7ED0), setLevelDetour); // After line 1279
+		static SafetyHookMid removeSkeletonSkillHook = Utils::CreateMidHook(reinterpret_cast<void*>(moduleBaseAddress + 0x2FD1B6), removeSkeletonSkillDetour);
 		
 		Utils::CreateHook(reinterpret_cast<void**>(UpdateStats), &updateStatsDetour, reinterpret_cast<void**>(&pOriginalUpdateStats));
 		

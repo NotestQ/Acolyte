@@ -1,9 +1,9 @@
 #pragma once
 #include <string>
 #include <unordered_set>
+#include <vector>
+#include <optional>
 #include <filesystem>
-
-typedef std::unordered_map<std::string, std::unordered_set<std::string>> Graph; // ModName, deps
 
 struct ModManifest {
     std::string name;
@@ -11,6 +11,10 @@ struct ModManifest {
     std::unordered_set<std::string> dependencies; // TODO: SemVer matching
     std::unordered_set<std::string> incompatible; // TODO: SemVer matching
     std::filesystem::path manifest_path;
+    std::string description;
+    std::string preview;
 };
-static std::unordered_map<std::string, ModManifest> ManifestMap;
-std::optional<std::vector<ModManifest>> ParseMods(const std::filesystem::path& modsFolderPath);
+ModManifest* FindMod(std::vector<ModManifest>& mods, const std::string& name);
+std::vector<ModManifest> ReadMods(std::filesystem::path modsFolderPath);
+bool SortMods(std::vector<ModManifest>& mods, std::string& error);
+bool CheckModOrder(std::vector<ModManifest>& mods, std::string& error);
