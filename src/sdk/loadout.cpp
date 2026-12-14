@@ -2,6 +2,7 @@
 #include <extra_storage.h>
 #include <game_memory.h>
 #include <gameplay_patches.h>
+#include <algorithm>
 #include <charconv>
 #include <Acolyte/background.h>
 #include <Acolyte/extradata.h>
@@ -27,6 +28,7 @@ using SetStartingWeaponFn = void(__thiscall*)(Inventory*, std::shared_ptr<Item>,
 using UpdateSkillTextFn = void(__thiscall*)(Skill*);
 static SetStartingItemsFn pOriginalSetStartingItems;
 static SetStartingItemsFn pOriginalRandomizeStartingItems;
+static auto InventoryEquipItem = reinterpret_cast<EquipItemFn>(moduleBaseAddress + 0x20A9A0);
 static EquipItemFn pOriginalEquipItem;
 static SetStartingWeaponFn pOriginalSetStartingWeapon;
 static UpdateSkillTextFn UpdateSkillText;
@@ -55,6 +57,7 @@ static bool HasLoadout(Player& player) {
 static void Collect(std::shared_ptr<Player> player, SetStartingItemsFn original, bool first) {
     if (restoringLoadout || !HasLoadout(*player)) return original(player);
     auto state = sdk::ExtraData::Attach<PlayerLoadout>(player.get());
+    if (!state) return original(player);
     if (first) {
         auto found = loadouts.find(player->playerClass);
         state->starting = found == loadouts.end() ? StartingLoadout{} : found->second;
@@ -62,7 +65,7 @@ static void Collect(std::shared_ptr<Player> player, SetStartingItemsFn original,
     auto firstItem = state->starting.items.size();
     {
         CollectedLoadout current{*player, state->starting};
-        PatchScope scope(collecting, current);
+        ScopedValue scope(collecting, &current);
         original(player);
     }
     for (size_t i = firstItem; i < state->starting.items.size(); ++i) {
@@ -124,7 +127,7 @@ void sdk::Item::AddAttribute(::Item& item, AttributeType type, float value) {
 
 bool EquipItem(Inventory& inventory, std::shared_ptr<Item> item) {
     using IsEquipped = bool(__thiscall*)(Inventory*, std::shared_ptr<Item>);
-    reinterpret_cast<EquipItemFn>(moduleBaseAddress + 0x20A9A0)(&inventory, item, true);
+    InventoryEquipItem(&inventory, item, true);
     return reinterpret_cast<IsEquipped>(moduleBaseAddress + 0x2130C0)(&inventory, item);
 }
 
@@ -156,10 +159,9 @@ bool sdk::Item::Give(::Player& player, const StartingItem& entry) {
     if (!player.level || !inventory.items) return false;
     auto item = PrepareStartingItem(player, entry);
     if (!item) return false;
-    using AddEntity = void(__thiscall*)(Level*, const std::shared_ptr<Entity>&);
     auto entities = player.level->entities;
-    if (!entities || item != entry.generated || std::find(entities->begin(), entities->end(), item) == entities->end())
-        reinterpret_cast<AddEntity>(moduleBaseAddress + 0x24AFC0)(player.level, item);
+    if (!entities || item != entry.generated || !std::ranges::contains(*entities, item))
+    AddEntity(player.level, item);
     if (entry.placement == ItemPlacement::StartingWeapon) {
         pOriginalSetStartingWeapon(&inventory, item, false, true);
         return true;
@@ -357,7 +359,7 @@ static void InitLoadouts() {
     sdk::ExtraData::Register<PlayerLoadout>("Acolyte.StartingLoadout", {true, true, nullptr, writeLoadout, readLoadout});
     Utils::CreateHook(reinterpret_cast<void*>(moduleBaseAddress + 0x30AC30), setStartingItemsDetour, reinterpret_cast<void**>(&pOriginalSetStartingItems));
     Utils::CreateHook(reinterpret_cast<void*>(moduleBaseAddress + 0x30C620), randomizeStartingItemsDetour, reinterpret_cast<void**>(&pOriginalRandomizeStartingItems));
-    Utils::CreateHook(reinterpret_cast<void*>(moduleBaseAddress + 0x20A9A0), equipItemDetour, reinterpret_cast<void**>(&pOriginalEquipItem));
+    Utils::CreateHook(reinterpret_cast<void*>(InventoryEquipItem), equipItemDetour, reinterpret_cast<void**>(&pOriginalEquipItem));
     Utils::CreateHook(reinterpret_cast<void*>(moduleBaseAddress + 0x20A600), setStartingWeaponDetour, reinterpret_cast<void**>(&pOriginalSetStartingWeapon));
     static SafetyHookMid flailBackgroundHook = Utils::CreateMidHook(reinterpret_cast<void*>(moduleBaseAddress + 0x30BE4C), flailBackgroundDetour);
     static SafetyHookMid startingSkillsHook = Utils::CreateMidHook(reinterpret_cast<void*>(moduleBaseAddress + 0x309D67), startingSkillsDetour);

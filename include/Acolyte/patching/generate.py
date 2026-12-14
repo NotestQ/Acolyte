@@ -1,4 +1,4 @@
-"""Register functions marked with [[acolyte::patch]]."""
+"""Generate C++ for Acolyte's patch, extra data and RPC attributes."""
 
 import hashlib
 import json
@@ -7,7 +7,7 @@ import sys
 from pathlib import Path
 
 
-# Keep the original offsets so errors point to the line in the mod
+# Leave strings and comments blank so a tag in either one is ignored
 NON_CODE = re.compile(
     r'//(?:\\\n|[^\n])*|/\*.*?\*/|(?:u8|[LuU])?R"(?P<raw>[^\s()\\]{0,16})\(.*?\)(?P=raw)"'
     r'|"(?:\\.|[^"\\])*"|\'(?:\\.|[^\'\\])*\'|^[ \t]*\#(?:\\\n|[^\n])*',
@@ -16,6 +16,7 @@ TAG = re.compile(r'\[\[\s*acolyte\s*::\s*(\w+)\s*\(([^()]*)\)\s*\]\]')
 TAG_START = re.compile(r'\[\[\s*acolyte\s*::')
 METHOD = re.compile(r'\s*(?:(?:static|inline|constexpr)\s+)*(void|bool)\s+(\w+)\s*\(([^()]*)\)\s*(?:noexcept\s*)?([;{])')
 PRIORITIES = ('High', 'Normal', 'Low')
+HEADERS = ('.h', '.hpp', '.hh', '.inl')
 
 
 def mask(text):
@@ -39,6 +40,31 @@ def signatures():
         for target in re.finditer(r'detail::Target<(\w+), (\w+),[^>]+> (\w+);', ns[2]):
             targets[ns[1] + '::' + target[3]] = {'Prefix': target[1], 'Postfix': target[2]}
     return fields, targets
+
+
+def extra_fields(code, start, end, fail):
+    members = []
+    declarations = code[start:end].split(';')
+    for declaration in declarations[:-1]:
+        field = declaration.strip()
+        if field:
+            match = re.fullmatch(r'([\w:<> ,]+?)\s+(\w+)\s*(?:=.*|\{.*\})?', field, re.S)
+            if not match or re.search(r'\b(static|const|using|friend|volatile|mutable|typedef)\b', match[1]):
+                fail(start, 'expected a writable data member; use a custom codec for this declaration')
+            # Allow the comma in std::map<K, V>, but not two fields in one declaration
+            depth = 0
+            for char in match[1]:
+                if char == '<':
+                    depth += 1
+                elif char == '>':
+                    depth -= 1
+                elif char == ',' and depth == 0:
+                    fail(start, 'declare one field per line')
+            members.append(match[2])
+        start += len(declaration) + 1
+    if declarations[-1].strip():
+        fail(start, 'expected a field declaration')
+    return members
 
 
 def generate(path, relative, text=None):
@@ -66,11 +92,29 @@ def generate(path, relative, text=None):
         used_tags.add(tag.start())
         edits.append((tag.start(), tag.end(), re.sub(r'[^\n]', ' ', tag[0])))
 
+    def method_end(method):
+        if method[4] == ';':
+            return method.end()
+        end = braces.get(method.end() - 1)
+        if end is None:
+            fail(method.start(), f'cannot find end of {method[2]}')
+        return end
+
+    def registration_id(pos):
+        return hashlib.sha256(f'{relative}:{pos}'.encode()).hexdigest()[:16]
+
+    def register_shared(tag, end, symbol, call, error):
+        ident = registration_id(tag.start())
+        line = text.count('\n', 0, end) + 1
+        edits.append((end, end,
+            f'\ninline ::sdk::detail::TaggedPatch {symbol}{ident}{{{json.dumps(relative)}, {tag.start()}, +[]() {{'
+            f' if (!{call}) throw std::runtime_error({error}); }} }};\n#line {line} {filename}\n'))
+
     def add(method, target, phase, priority, member):
         pos = method.start()
         if phase not in ('Prefix', 'Postfix') or priority not in PRIORITIES:
             fail(pos, 'expected Prefix or Postfix and an optional High, Normal or Low priority')
-        result, name, params, terminator = method.groups()
+        result, name, params, _ = method.groups()
         if member and not re.search(r'\bstatic\b', method[0].split('(')[0]):
             fail(pos, f'{name} must be static')
         context = targets[target][phase]
@@ -96,13 +140,11 @@ def generate(path, relative, text=None):
             checks.append(f'static_assert(std::is_same_v<std::remove_cvref_t<{typ}>, '
                           f'std::remove_cvref_t<decltype({arg})>>, "{target}.{phase}: expected {available[field]} {field}");')
             args.append(arg)
-        end = method.end() if terminator == ';' else braces.get(method.end() - 1)
-        if end is None:
-            fail(pos, f'cannot find end of {name}')
+        end = method_end(method)
         storage = 'inline static' if member else 'static'
         line = text.count('\n', 0, end) + 1
         call = f'{name}({", ".join(args)})'
-        adapter = (f'\n{storage} ::sdk::detail::TaggedPatch acolytePatch{pos}{{{json.dumps(relative)}, {pos}, +[]() {{\n'
+        adapter = (f'\n{storage} ::sdk::detail::TaggedPatch acolytePatch{registration_id(pos)}{{{json.dumps(relative)}, {pos}, +[]() {{\n'
                    f'    ::sdk::{target}.{phase}(+[](::sdk::{context}& event) {{\n'
                    + ''.join('        ' + check + '\n' for check in checks)
                    + f'        {call};\n    }}, ::sdk::Priority::{priority});\n}}}};\n#line {line} {filename}\n')
@@ -113,19 +155,14 @@ def generate(path, relative, text=None):
         method = METHOD.match(code, rpc.end())
         if not method or method[1] != 'void':
             fail(rpc.start(), 'put rpc before a void function')
-        if path.suffix.lower() in ('.h', '.hpp', '.hh', '.inl') and re.search(r'\bstatic\b', method[0].split('(')[0]):
+        if path.suffix.lower() in HEADERS and re.search(r'\bstatic\b', method[0].split('(')[0]):
             fail(rpc.start(), 'use an inline RPC function with external linkage in a shared header')
         consume(rpc)
         name = method[2]
-        pos = method.end() if method[4] == ';' else braces.get(method.end() - 1)
-        if pos is None: fail(rpc.start(), 'cannot find end of RPC')
-        ident = hashlib.sha256(f'{relative}:{rpc.start()}'.encode()).hexdigest()[:16]
-        line = text.count('\n', 0, pos) + 1
-        # Keep the wire name independent of the declaration's line number
+        # Moving the function within the file shouldn't change its name in multiplayer
         key = json.dumps(relative + '/' + name)
-        edits.append((pos, pos, f'\ninline ::sdk::detail::TaggedPatch acolyteRpc{ident}{{{json.dumps(relative)}, {rpc.start()}, +[]() {{'
-            f' if (!::sdk::Net::detail::Register<&{name}>({key}, &{name}))'
-            f' throw std::runtime_error("Conflicting RPC registration: " {key}); }} }};\n#line {line} {filename}\n'))
+        register_shared(rpc, method_end(method), 'acolyteRpc',
+                        f'::sdk::Net::detail::Register<&{name}>({key}, &{name})', f'"Conflicting RPC registration: " {key}')
     for tag in tags:
         if tag[1] != 'extra':
             continue
@@ -142,41 +179,18 @@ def generate(path, relative, text=None):
         if end is None:
             fail(start, 'cannot find end of extra data struct')
         consume(tag)
-        members = []
-        cursor = start
-        while cursor < end - 1:
-            semi = code.find(';', cursor, end - 1)
-            if semi == -1:
-                if code[cursor:end-1].strip():
-                    fail(cursor, 'expected a field declaration')
-                break
-            decl = code[cursor:semi].strip()
-            if not decl:
-                cursor = semi + 1
-                continue
-            field = re.fullmatch(r'([\w:<> ,]+?)\s+(\w+)\s*(?:=.*|\{.*\})?', decl, re.S)
-            if not field or re.search(r'\b(static|const|using|friend|volatile|mutable|typedef)\b', field[1]):
-                fail(cursor, 'expected a writable data member; use a custom codec for this declaration')
-            depth = 0
-            for c in field[1]:
-                if c == '<': depth += 1
-                if c == '>': depth -= 1
-                if c == ',' and depth == 0: fail(cursor, 'declare one field per line')
-            members.append(field[2])
-            cursor = semi + 1
-        line = text.count('\n', 0, end) + 1
+        members = extra_fields(code, start, end - 1, fail)
         visit = ''.join(f'    visit("{m}", value.{m});\n' for m in members)
         edits.append((end - 1, end - 1,
             f'\n    template<class Visitor> friend void AcolyteFields({name}& value, Visitor&& visit) {{\n{visit}    }}'
             f'\n    template<class Visitor> friend void AcolyteFields(const {name}& value, Visitor&& visit) {{\n{visit}    }}\n'))
         semi = re.match(r'\s*;', code[end:])
-        if not semi: fail(end, 'expected a semicolon after the extra data struct')
-        pos = end + semi.end()
-        ident = hashlib.sha256(f'{relative}:{tag.start()}'.encode()).hexdigest()[:16]
+        if not semi:
+            fail(end, 'expected a semicolon after the extra data struct')
         save = 'true' if storage[2] else 'false'
-        edits.append((pos, pos, f'\ninline ::sdk::detail::TaggedPatch acolyteExtra{ident}{{{json.dumps(relative)}, {tag.start()}, +[]() {{'
-                      f' if (!::sdk::ExtraData::detail::RegisterFields<{name}>({storage[1]}, {save}))'
-                      f' throw std::runtime_error("Conflicting extra data registration: " {storage[1]}); }} }};\n#line {line} {filename}\n'))
+        register_shared(tag, end + semi.end(), 'acolyteExtra',
+                        f'::sdk::ExtraData::detail::RegisterFields<{name}>({storage[1]}, {save})',
+                        f'"Conflicting extra data registration: " {storage[1]}')
     for index, tag in enumerate(tags):
         if tag.start() in used_tags or tag[1] != 'patch':
             continue
@@ -212,7 +226,7 @@ def generate(path, relative, text=None):
                     if method[2] in ('Prefix', 'Postfix'):
                         add(method, target, method[2], priority, True)
                         count += 1
-                    cursor = braces[method.end() - 1] if method[4] == '{' else method.end()
+                    cursor = method_end(method)
                 elif code[cursor] == '{' and cursor in braces:
                     cursor = braces[cursor]
                 else:
@@ -247,8 +261,6 @@ def generate(path, relative, text=None):
     return f'#include <Acolyte/patching/module.h>\n#include <Acolyte/net.h>\n#line 1 {filename}\n' + text
 
 
-# Rewrite project includes that lead to a tagged header. Each translation unit keeps its own
-# generated files, the inline registration in a shared header still has one address in the DLL
 INCLUDE = re.compile(r'^([ \t]*#[ \t]*include[ \t]*)([<"])([^>"\n]+)[>"]', re.M)
 
 
@@ -270,11 +282,12 @@ def translation_unit(source, relative, output, root, include_dirs):
                 target = (directory / match[3]).resolve()
                 if target.is_file():
                     includes[path].append((match, target))
-                    if (target.suffix.lower() in ('.h', '.hpp', '.hh', '.inl') and
+                    if (target.suffix.lower() in HEADERS and
                             any(r in target.parents for r in roots) and sdk not in target.parents):
                         scan(target)
                     break
     scan(source)
+    # If a header uses a tag, the files that include it need the generated copy too
     affected = set(tagged)
     while True:
         previous = len(affected)

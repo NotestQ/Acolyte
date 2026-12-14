@@ -35,7 +35,7 @@ std::shared_ptr<Item> PickUpItem(Inventory& inventory, std::shared_ptr<Item> ite
     bool picked = false;
     if (allowed) {
         if (changeCount) item->count = quantity;
-        PatchScope scope(pickup, attempt);
+        ScopedValue scope(pickup, &attempt);
         picked = pickUp(&inventory, item, quiet, effect, x, y);
         if (!picked && changeCount && item->count == quantity) item->count = previous;
     }
@@ -58,7 +58,7 @@ static void dropped(sdk::InventoryTransfer& transfer, ItemPtr& item) {
 }
 
 static ItemPtr* __fastcall dropAtDetour(Inventory* inventory, void*, ItemPtr* out, int x, int y, bool wholeStack, bool sendEvent) {
-    // dropDecrement calls dropItemAt for the last item, it already ran the drop prefix before unequipping it
+    // dropDecrement already ran the prefix when dropping the last item in a stack
     if (reinterpret_cast<uintptr_t>(_ReturnAddress()) == moduleBaseAddress + 0x20E7E4 ||
         !inventory->items || x < 0 || x >= 7 || y < 0 || y >= 5 || !inventory->items[x][y])
         return dropAt(inventory, out, x, y, wholeStack, sendEvent);
@@ -86,7 +86,7 @@ static bool __fastcall stackDetour(Inventory* inventory, void*, std::shared_ptr<
     StackAttempt attempt{*inventory, item};
     bool merged;
     {
-        PatchScope scope(merging, attempt);
+        ScopedValue scope(merging, &attempt);
         merged = stackItem(inventory, item, quiet, animate);
     }
     if (attempt.stack) {
@@ -193,7 +193,7 @@ static bool(__thiscall* useItem)(Item*, std::shared_ptr<Item>);
 static bool __fastcall useItemDetour(Item* item, void*, std::shared_ptr<Item> target) {
     auto player = item->holder.lock();
     if (!player || item->clientSide) return useItem(item, target);
-    HealingSource healing(item);
+    ScopedValue healing(healingSource, item);
     auto original = target;
     sdk::ItemUse use{*player, *item, target};
     bool allowed = Decide<sdk::ItemUsePrefix>(PatchPoint::PlayerUseItemPrefix, use);

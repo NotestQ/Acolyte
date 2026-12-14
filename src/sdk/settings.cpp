@@ -2,12 +2,13 @@
 #include <Acolyte/ui.h>
 #include <Acolyte/resources.h>
 #include <Acolyte/utils.h>
-#include <Vagante/client.h>
+#include <Vagante/input.h>
 #include "core.h"
 #include "loader_settings.h"
 #include "sdk_registry.h"
 #include <algorithm>
 #include <span>
+#include <tuple>
 #include <deque>
 
 namespace UI = sdk::UI;
@@ -16,7 +17,6 @@ static uintptr_t moduleBaseAddress = (uintptr_t)GetModuleHandleA(NULL);
 static std::deque<sdk::Settings::ModSettings> modTabs;
 static std::vector<sdk::Settings::ModSettings*> visitedTabs;
 static bool open;
-static Client* currentClient;
 static MainMenu* mainMenu;
 static GuiButton* settingsButton;
 static GuiWindow* window;
@@ -85,24 +85,26 @@ static InputActionFn ActionHeld;
 static CloseWindowFn CloseGameWindow;
 static DrawBackgroundFn DrawBackground;
 
-static bool Contains(std::vector<std::string>& names, std::string& name) {
-    return std::find(names.begin(), names.end(), name) != names.end();
-}
-
 static void RefreshPacks() {
     auto found = Loader::FindPacks();
     found.insert(found.end(), Loader::loadedPacks.begin(), Loader::loadedPacks.end());
     // Leave missing packs in the list if they're enabled so you can still turn them off
     std::erase_if(packs, [&](auto& pack) {
-        return !Contains(found, pack) && !Contains(pending.packs, pack);
+        return !std::ranges::contains(found, pack) && !std::ranges::contains(pending.packs, pack);
     });
     for (auto& pack : found) {
-        if (!Contains(packs, pack)) packs.push_back(pack);
+        if (!std::ranges::contains(packs, pack)) packs.push_back(pack);
     }
 }
 
 static int RowCount() {
     return activeTab == 0 ? mods.size() : packs.size();
+}
+
+static int GetRow(GuiElement* control) {
+    for (int i = 0; i < rowsPerPage; i++)
+        if (control == rows[i] || control == enabled[i]) return firstRow + i;
+    return -1;
 }
 
 static std::string PackName(std::string filename) {
@@ -112,7 +114,7 @@ static std::string PackName(std::string filename) {
 
 static bool SettingsDiffer(LoaderSettings& other) {
     return pending.modOrder != other.modOrder || pending.packs != other.packs ||
-        !std::is_permutation(pending.disabledMods.begin(), pending.disabledMods.end(), other.disabledMods.begin(), other.disabledMods.end());
+        !std::ranges::is_permutation(pending.disabledMods, other.disabledMods);
 }
 
 static void UpdateActions() {
@@ -122,10 +124,14 @@ static void UpdateActions() {
     UI::SetText(back, changed ? "Discard & back" : "Back");
 }
 
+static GuiWindow* AddPanel(GuiWindow* parent, int x, int y, int width, int height) {
+    auto panel = UI::CreatePanel(x, y, width, height, false);
+    UI::AddElement(parent, panel);
+    return panel;
+}
+
 static GuiWindow* TextArea(GuiWindow* parent, int x, int width) {
-    auto area = UI::CreatePanel(x, 0, width, 0, false);
-    UI::AddElement(parent, area);
-    return area;
+    return AddPanel(parent, x, 0, width, 0);
 }
 
 static std::vector<FancyText> WrapText(int width, std::string text) {
@@ -225,8 +231,8 @@ static GuiButton* AddButton(GuiWindow* parent, int x, int y, int width, std::str
 }
 
 static bool RowEnabled(int index) {
-    if (activeTab == 0) return !Contains(pending.disabledMods, mods[index].name);
-    return Contains(pending.packs, packs[index]);
+    if (activeTab == 0) return !std::ranges::contains(pending.disabledMods, mods[index].name);
+    return std::ranges::contains(pending.packs, packs[index]);
 }
 
 static bool RowLoaded(int index) {
@@ -320,8 +326,9 @@ static void UpdateState() {
     bool failed = activeTab == 0 && failedMods.contains(mods[selected].name);
     std::string status = loaded ? "Loaded" : "Not loaded";
     if (failed) status = "Load failed";
-    if ((loaded || failed) && !RowEnabled(selected)) status += "  /  Off next start";
-    if (!loaded && !failed && RowEnabled(selected)) status += "  /  Enabled on next start";
+    bool enabledNextStart = RowEnabled(selected);
+    if (enabledNextStart != (loaded || failed))
+        status += enabledNextStart ? "  /  Enabled on next start" : "  /  Off next start";
     if (activeTab == 0 && !mods[selected].version.empty()) status = mods[selected].version + "   " + status;
     auto lines = WrapText(state->w, status);
     for (auto& line : lines) line.color = {169, 181, 169, 255};
@@ -397,12 +404,11 @@ static void SelectTab(int index) {
     else {
         auto& tab = modTabs[index - 2];
         if (!tab.content) {
-            tab.content = UI::CreatePanel(20, 74, 600, 218, false);
-            UI::AddElement(window, tab.content);
+            tab.content = AddPanel(window, 20, 74, 600, 218);
             tab.OnCreate(tab.content);
         }
         tab.content->hidden = false;
-        if (std::find(visitedTabs.begin(), visitedTabs.end(), &tab) == visitedTabs.end()) {
+        if (!std::ranges::contains(visitedTabs, &tab)) {
             visitedTabs.push_back(&tab);
             tab.OnOpen();
         }
@@ -416,13 +422,11 @@ static void BuildMenu() {
     window = UI::CreatePanel(0, 0, 640, 360, false);
     wrap = UI::CreateText(0, 0, 320, "");
     wrap->padding = 0;
-    auto tabBar = UI::CreatePanel(40, 18, 560, 20, false);
-    UI::AddElement(window, tabBar);
+    auto tabBar = AddPanel(window, 40, 18, 560, 20);
     tabPrevious = AddButton(tabBar, 52, 20, 24, "<");
     tabNext = AddButton(tabBar, 564, 20, 24, ">");
     for (auto& tab : tabs) tab = AddButton(tabBar, 0, 20, 112, "");
-    listPanel = UI::CreatePanel(32, 64, 224, 240, false);
-    UI::AddElement(window, listPanel);
+    listPanel = AddPanel(window, 32, 64, 224, 240);
     emptyList = TextArea(listPanel, 170, 300);
     enabledHeading = TextArea(listPanel, 33, 42);
     SetCaption(enabledHeading, "Enabled");
@@ -442,8 +446,7 @@ static void BuildMenu() {
     moveDown = AddButton(listPanel, 113, 0, 66, "Move down");
     sort = AddButton(listPanel, 183, 0, 65, "Sort");
 
-    details = UI::CreatePanel(264, listPanel->y, 328, listPanel->h, false);
-    UI::AddElement(window, details);
+    details = AddPanel(window, 264, listPanel->y, 328, listPanel->h);
     title = TextArea(details, 268, 320);
     state = TextArea(details, 268, 320);
     description = TextArea(details, 268, 320);
@@ -462,7 +465,7 @@ static void ClearMainMenuHighlight(MainMenu* menu) {
 }
 
 static void OpenSettings() {
-    if (!currentClient || !currentClient->mainMenu->open) return;
+    if (!mainMenu || !mainMenu->open) return;
     if (!window) BuildMenu();
     pending = Loader::savedSettings;
     mods = Loader::GetMods(pending, false);
@@ -488,7 +491,7 @@ static void SaveOrder() {
         auto enabledPacks = pending.packs;
         pending.packs.clear();
         for (auto& pack : packs) {
-            if (Contains(enabledPacks, pack)) pending.packs.push_back(pack);
+            if (std::ranges::contains(enabledPacks, pack)) pending.packs.push_back(pack);
         }
     }
 }
@@ -505,8 +508,7 @@ static void CheckEnabled(int i) {
     if (enabled[i]->hidden || enabled[i]->checked == RowEnabled(index)) return;
     auto& list = activeTab == 0 ? pending.disabledMods : pending.packs;
     auto& name = activeTab == 0 ? mods[index].name : packs[index];
-    if (Contains(list, name)) std::erase(list, name);
-    else list.push_back(name);
+    if (!std::erase(list, name)) list.push_back(name);
     if (activeTab == 1) SaveOrder();
     if (index != selected) SelectRow(index);
     else {
@@ -552,7 +554,7 @@ static void ButtonPressed(GuiButton* button) {
         if (!ApplySettings()) return;
         std::string error;
         if (Loader::Restart(error))
-            CloseGameWindow(reinterpret_cast<sf::Window*>(currentClient->window));
+            CloseGameWindow(reinterpret_cast<sf::Window*>(mainMenu->window));
         else ShowNotice(error);
         return;
     }
@@ -577,12 +579,11 @@ static void ButtonPressed(GuiButton* button) {
         focus = rows[selected - firstRow];
         return;
     }
-    for (int i = 0; i < rowsPerPage; i++) {
-        if (button == rows[i]) {
-            SelectRow(firstRow + i);
-            focus = rows[i];
-            return;
-        }
+    int row = GetRow(button);
+    if (row >= 0) {
+        SelectRow(row);
+        focus = button;
+        return;
     }
     if (button == moveUp || button == moveDown) {
         int other = selected + (button == moveUp ? -1 : 1);
@@ -599,14 +600,14 @@ static void ButtonPressed(GuiButton* button) {
                 ShowNotice(error);
                 return;
             }
-            auto entry = std::find_if(mods.begin(), mods.end(), [&](auto& mod) { return mod.name == name; });
+            auto entry = std::ranges::find(mods, name, &ModManifest::name);
             selected = static_cast<int>(entry - mods.begin());
             SaveOrder();
         }
         else {
             auto name = packs.empty() ? "" : packs[selected];
             RefreshPacks();
-            auto entry = std::find(packs.begin(), packs.end(), name);
+            auto entry = std::ranges::find(packs, name);
             if (entry != packs.end()) selected = static_cast<int>(entry - packs.begin());
             UpdateList();
             UpdateDetails();
@@ -657,13 +658,11 @@ static void GetControls(GuiWindow* panel, std::vector<GuiElement*>& controls) {
 static void MoveFocus(std::vector<GuiElement*>& controls, int dx, int dy) {
     auto from = focus;
     if (dy && activeTab < 2) {
-        for (int i = 0; i < rowsPerPage; i++) {
-            if (from != rows[i] && from != enabled[i]) continue;
-            int index = firstRow + i + dy;
-            if (index < 0 || index >= RowCount()) break;
-            SelectRow(index);
+        int index = GetRow(from);
+        if (index >= 0 && index + dy >= 0 && index + dy < RowCount()) {
+            SelectRow(index + dy);
             int row = selected - firstRow;
-            focus = from == rows[i] ? static_cast<GuiElement*>(rows[row]) : enabled[row];
+            focus = from->type == GuiElementType::BUTTON ? static_cast<GuiElement*>(rows[row]) : enabled[row];
             return;
         }
     }
@@ -682,7 +681,7 @@ static void MoveFocus(std::vector<GuiElement*>& controls, int dx, int dy) {
         return;
     }
     // Stay in the same row or column if there's another control in it
-    int bestLane = INT_MAX, bestDistance = INT_MAX, bestOffset = INT_MAX;
+    auto best = std::tuple(INT_MAX, INT_MAX, INT_MAX);
     for (auto to : controls) {
         int x = (to->x + to->w / 2) - (from->x + from->w / 2);
         int y = (to->y + to->h / 2) - (from->y + from->h / 2);
@@ -690,17 +689,15 @@ static void MoveFocus(std::vector<GuiElement*>& controls, int dx, int dy) {
         int lane = dy ? (to->x >= from->x + from->w || from->x >= to->x + to->w) : (y != 0);
         int distance = std::abs(dy ? y : x);
         int offset = std::abs(dy ? x : y);
-        if (std::tie(lane, distance, offset) < std::tie(bestLane, bestDistance, bestOffset)) {
-            bestLane = lane;
-            bestDistance = distance;
-            bestOffset = offset;
+        auto score = std::tuple(lane, distance, offset);
+        if (score < best) {
+            best = score;
             focus = to;
         }
     }
 }
 
-static void StepSettings(Client* client, Input* input) {
-    currentClient = client;
+static void StepSettings(Client*, Input* input) {
     if (!open) return;
     if (KeyPressed(input, sf::Keyboard::Escape) || ControllerAction(input, ACTION_PAUSE, ActionPressed)) {
         GoBack();
@@ -715,7 +712,7 @@ static void StepSettings(Client* client, Input* input) {
         int secondY = second->y + second->h / 2;
         return firstY == secondY ? first->x < second->x : firstY < secondY;
     });
-    if (std::find(controls.begin(), controls.end(), focus) == controls.end()) focus = controls.front();
+    if (!std::ranges::contains(controls, focus)) focus = controls.front();
     bool left = MouseHeld(0);
     bool right = MouseHeld(1);
     bool mouseChanged = position.x != mousePosition.x || position.y != mousePosition.y || left != mouseLeft || right != mouseRight;
@@ -733,15 +730,12 @@ static void StepSettings(Client* client, Input* input) {
     if (KeyPressed(input, sf::Keyboard::Left) || ControllerAction(input, ACTION_LEFT, ActionPressed)) MoveFocus(controls, -1, 0);
     if (KeyPressed(input, sf::Keyboard::Right) || ControllerAction(input, ACTION_RIGHT, ActionPressed)) MoveFocus(controls, 1, 0);
     if (KeyPressed(input, sf::Keyboard::Tab)) {
-        auto it = std::find(controls.begin(), controls.end(), focus);
+        auto it = std::ranges::find(controls, focus);
         focus = it == controls.end() || ++it == controls.end() ? controls.front() : *it;
     }
     if (focus != beforeKeys && activeTab < 2) {
-        for (int i = 0; i < rowsPerPage; i++) {
-            if (focus != rows[i] && focus != enabled[i]) continue;
-            SelectRow(firstRow + i);
-            break;
-        }
+        int row = GetRow(focus);
+        if (row >= 0) SelectRow(row);
     }
     focus->hover = true;
     auto select = focus->type == GuiElementType::SELECT ? static_cast<GuiSelect*>(focus) : nullptr;
@@ -785,7 +779,6 @@ static void DestroySettings(Client*) {
     if (previewCreated) sdk::Resources::TextureDestructor(&preview);
     previewCreated = previewLoaded = false;
     for (auto& tab : modTabs) tab.content = nullptr;
-    currentClient = nullptr;
     mainMenu = nullptr;
     settingsButton = nullptr;
 }
@@ -798,7 +791,7 @@ void __fastcall settingsMenuResetDetour(MainMenu* menuThis, void*, bool intro, b
     auto options = menuThis->optionsButton;
     settingsButton = UI::CreateButton(options->x, options->y + 20, options->w, options->h, "Mod settings");
     menuThis->exitButton->y += 20;
-    auto exit = std::find(menuThis->guiElements.begin(), menuThis->guiElements.end(), menuThis->exitButton);
+    auto exit = std::ranges::find(menuThis->guiElements, menuThis->exitButton);
     menuThis->guiElements.insert(exit, settingsButton);
 }
 

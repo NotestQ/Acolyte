@@ -4,6 +4,7 @@
 #include <Acolyte/logger.h>
 #include <Acolyte/ui.h>
 #include <resource_cache.h>
+#include <content_registry.h>
 #include <filesystem>
 #include <optional>
 #include <algorithm>
@@ -15,11 +16,10 @@
 namespace fs = std::filesystem;
 
 namespace sdk::PlayerClass {
-    static std::unordered_map<std::string, ModdedClass> ModdedClassMap;
-    static std::vector<std::string> ModdedClassList;
+    static ContentRegistry<ModdedClass> classes;
 
     std::vector<std::string> GetRegisteredNames() {
-        return ModdedClassList;
+        return classes.Names();
     }
 }
 
@@ -140,17 +140,16 @@ int __fastcall getPlayerClassDetour(PlayerMenu* menuThis, void*) {
             moddedClassAmount = (*lastClass)->moddedindex + 1;
     }
 
-    if (moddedClassAmount < sdk::PlayerClass::ModdedClassList.size()) {
-        auto wishSize = vectorSize + sdk::PlayerClass::ModdedClassList.size() - moddedClassAmount;
+    auto& classes = sdk::PlayerClass::classes.entries;
+    if (moddedClassAmount < classes.size()) {
+        auto wishSize = vectorSize + classes.size() - moddedClassAmount;
         playerClassVector.reserve(wishSize); // Reserve so we can push back without the vector resizing every time, micro optimization
         // Keep Random last if it's unlocked
         if (hasRandom)
             playerClassVector.pop_back();
 
-        for (auto i = moddedClassAmount; i < sdk::PlayerClass::ModdedClassList.size(); i++) {
-            auto& newClass = sdk::PlayerClass::ModdedClassMap.at(sdk::PlayerClass::ModdedClassList.at(i));
-            playerClassVector.push_back(static_cast<PlayerClass>(newClass.index));
-        }
+        for (auto i = moddedClassAmount; i < classes.size(); i++)
+            playerClassVector.push_back(static_cast<PlayerClass>(classes[i].index));
 
         if (hasRandom)
             playerClassVector.push_back(CLASS_RANDOM);
@@ -180,18 +179,9 @@ void __cdecl setStartingAttributesDetour(std::shared_ptr<Player> player, void* u
 }
 
 namespace sdk::PlayerClass {
-    static std::vector<ModdedClass*> assetLoadQueue;
-
     static void LoadQueuedAssets() {
-        if (assetLoadQueue.empty() || !sdk::Resources::ResourcesInitialized) return;
-
-        std::vector<ModdedClass*> pending;
-        pending.swap(assetLoadQueue);
-        for (auto* moddedClass : pending) {
-            if (!moddedClass->_textLoaded)
-                moddedClass->LoadText();
-            if (!moddedClass->_iconLoaded)
-                moddedClass->LoadIcon();
+        for (auto* moddedClass : classes.TakeQueuedAssets()) {
+            moddedClass->LoadText()->LoadIcon();
             if (!moddedClass->_paletteLoaded)
                 moddedClass->LoadPalettes();
         }
@@ -242,7 +232,7 @@ namespace sdk::PlayerClass {
     }
 
     ModdedClass* ModdedClass::LoadAssets() {
-        assetLoadQueue.push_back(this);
+        classes.assetLoadQueue.push_back(this);
         return this;
     }  
    
@@ -257,27 +247,22 @@ namespace sdk::PlayerClass {
         return this;
     }
 
-    static std::optional<ModdedClass*> RegisterInternal(const fs::path& classPath, const std::string& displayName, bool loadAssets) {
+    std::optional<ModdedClass*> RegisterFromPath(const fs::path& classPath, const std::string& displayName, bool loadAssets) {
         if (!fs::is_directory(classPath)) {
             playerClassLogger.LogError("Class folder does not exist: " + classPath.string());
             return std::nullopt;
         }
 
-        if (ModdedClassMap.contains(displayName)) {
+        if (auto existing = classes.Find(displayName)) {
             playerClassLogger.LogWarning("Class already registered: " + displayName);
-            return &ModdedClassMap[displayName];
+            return existing;
         }
 
-        auto& newClass = ModdedClassMap[displayName];
-        newClass.name = displayName;
-        newClass.moddedindex = ModdedClassList.size();
-        newClass.index = firstModdedClass + newClass.moddedindex;
+        auto& newClass = classes.Add(displayName, classPath, firstModdedClass);
         SaveSelections::Register(SaveSelections::Class, newClass.index, displayName);
-        newClass.mod_path = classPath;
         newClass.gfxPathStorage = classPath.generic_string() + "/"; // Vagante uses forward slashes so...
         newClass.gfxPath = newClass.gfxPathStorage.c_str(); // Store both as sometimes Vagante needs a pointer with a longer lifetime
 
-        ModdedClassList.push_back(displayName);
         playerClassLogger.LogDebug("Registered class '" + displayName + "' at modded index " +
             std::to_string(newClass.moddedindex) + " and game index " +
             std::to_string(newClass.index));
@@ -293,22 +278,9 @@ namespace sdk::PlayerClass {
     }
 
     std::optional<ModdedClass*> Register(const std::string& className, const std::string& displayName, bool loadAssets) {
-        // Get calling module path
-        auto callingModulePath = Utils::GetCallingModule();
-        if (!callingModulePath) {
-            playerClassLogger.LogError("Failed to detect calling module for class: " + displayName);
-            return std::nullopt;
-        }
-
-        // Extract directory from DLL path
-        fs::path modFolder = fs::path(*callingModulePath).parent_path();
-        fs::path classPath = modFolder / "classes" / className;
-
-        return RegisterInternal(classPath, displayName, loadAssets);
-    }
-
-    std::optional<ModdedClass*> RegisterFromPath(const fs::path& customPath, const std::string& displayName, bool loadAssets) {
-        return RegisterInternal(customPath, displayName, loadAssets);
+        auto path = GetContentPath("classes", className);
+        if (!path) return std::nullopt;
+        return RegisterFromPath(*path, displayName, loadAssets);
     }
 
     // Older mods import Register with a path under this name
@@ -317,11 +289,7 @@ namespace sdk::PlayerClass {
     }
 
     std::optional<ModdedClass*> GetByName(const std::string& displayName) {
-        auto it = ModdedClassMap.find(displayName);
-        if (it != ModdedClassMap.end()) {
-            return &it->second;
-        }
-        return std::nullopt;
+        return classes.Find(displayName);
     }
 
     std::optional<ModdedClass*> GetByIndex(int gameIndex) {
@@ -330,14 +298,11 @@ namespace sdk::PlayerClass {
     }
 
     std::optional<ModdedClass*> GetByModdedIndex(int moddedIndex) {
-        if (moddedIndex >= 0 && (uint)moddedIndex < ModdedClassList.size()) {
-            return &ModdedClassMap.at(ModdedClassList[moddedIndex]);
-        }
-        return std::nullopt;
+        return classes.Find(moddedIndex);
     }
 
     int GetPlayableClassCount() {
-        return 5 + static_cast<int>(ModdedClassList.size());
+        return 5 + static_cast<int>(classes.entries.size());
     }
 
     bool IsModdedClass(int gameIndex) {
@@ -361,8 +326,7 @@ namespace sdk::PlayerClass {
         static SafetyHookMid restartClassHook = Utils::CreateMidHook(reinterpret_cast<void*>(moduleBaseAddress + 0x1C1B0D), restartPlayerClassDetour);
         static SafetyHookMid checkRestartClassesHook = Utils::CreateMidHook(reinterpret_cast<void*>(moduleBaseAddress + 0x1506C1), checkRestartClassesDetour);
 
-        sdk::Resources::OnResourceInitialized.connect(LoadQueuedAssets);
-        sdk::UI::OnStep.connect([](Client*, Input*) { LoadQueuedAssets(); });
+        ConnectAssetLoader(LoadQueuedAssets);
 
         playerClassLogger.LogDebug("PlayerClass system initialized!");
     }

@@ -83,7 +83,7 @@ static std::string Capture(Server& server) {
         }
         for (auto& player : server.gameEngine.players) {
             if (!player) continue;
-            auto bytes = Extra::WritePlayer(*player, true);
+            auto bytes = Extra::WritePlayer(*player);
             if (!bytes.empty()) records[EntityKey(player->netId, *player)] = std::move(bytes);
         }
     }
@@ -178,7 +178,7 @@ static void ApplySessionData(Client& client) {
         auto found = records.find(EntityKey(netId, *entity));
         if (found == records.end()) continue;
         if (entity->type == TYPE_PLAYER)
-            Extra::ReadPlayer(*static_cast<Player*>(entity.get()), found->second, true);
+            Extra::ReadPlayer(*static_cast<Player*>(entity.get()), found->second);
         else if (Extra::Unpack(found->second, values)) Extra::Read(entity, values, true);
     }
 }
@@ -186,22 +186,13 @@ static void ApplySessionData(Client& client) {
 void ReadSessionData(Client& client, Message& message) {
     if (Multiplayer::vanillaClient || !message.buffer || message.bit < 0) return;
     ModNet::ReadState(client, message);
-    if (client.server) return;
-    auto messageBits = uint64_t(message.bufferSize) * 8;
-    if (messageBits < uint64_t(message.bit) + headerBits) return;
-    int bit = message.bit;
-    int uncompressed = message.uncompressBit;
-    if (uint(Multiplayer::ReadBits(&message, 32, true)) != sessionTag) {
-        message.bit = bit;
-        message.uncompressBit = uncompressed;
-        return;
-    }
+    if (client.server || !Multiplayer::ReadTag(message, sessionTag, headerBits)) return;
     uint id = Multiplayer::ReadBits(&message, 32, true);
     uint size = Multiplayer::ReadBits(&message, 32, true);
     uint offset = Multiplayer::ReadBits(&message, 32, true);
     uint count = Multiplayer::ReadBits(&message, 32, true);
     if (size > maxTransfer || !count || count > chunkSize || offset > size || count > size - offset ||
-        messageBits < uint64_t(message.bit) + count * 8) return;
+        !Multiplayer::HasBits(message, count * 8)) return;
     if (receivingClient != &client) ResetSessionData(nullptr);
     if (receivingClient && int32_t(id - receivingSequence) < 0) return;
     if (!receivingClient || id != receivingSequence || (!offset && receivedCount == size)) {

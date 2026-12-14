@@ -119,46 +119,29 @@ namespace sdk::Resources {
         return AppendTextureFrame(texturePath, imagePath, chunkSize) >= 0;
     }
 
+    bool LoadIconFrame(int& frame, const std::string& texturePath, const std::filesystem::path& folder, int size) {
+        int added = AppendTextureFrame(texturePath, (folder / "icon.png").string(), size);
+        if (added < 0) return false;
+        frame = added;
+        return true;
+    }
+
     std::vector<sf::Image> SeparateImageChunks(sf::Image& image, int chunkSize) {
         std::vector<sf::Image> returnVector;
+        unsigned int columns = image.m_size.x / chunkSize;
+        unsigned int rows = image.m_size.y / chunkSize;
+        size_t rowBytes = size_t(chunkSize) * 4;
+        returnVector.reserve(columns * rows);
 
-        sf::Vector2<uint> imageSize = image.m_size;
-        unsigned int width = imageSize.x;
-        unsigned int height = imageSize.y;
-
-        unsigned int xChunks = width / chunkSize;
-        unsigned int yChunks = height / chunkSize;
-
-        returnVector.reserve(xChunks * yChunks);
-
-        const std::vector<unsigned char>& src = image.m_pixels;
-        const unsigned int srcStride = width * 4;
-
-        for (unsigned int cy = 0; cy < yChunks; cy++) {
-            unsigned int yStart = cy * chunkSize;
-            unsigned int yEnd = min(yStart + chunkSize, height);
-
-            for (unsigned int cx = 0; cx < xChunks; cx++) {
-                unsigned int xStart = cx * chunkSize;
-                unsigned int xEnd = min(xStart + chunkSize, width);
-
-                sf::Image newImage;
-                newImage.m_size = sf::Vector2<uint>(chunkSize, chunkSize);
-                newImage.m_pixels.clear();
-                newImage.m_pixels.reserve(chunkSize * chunkSize * 4);
-
-                for (unsigned int y = yStart; y < yEnd; ++y) {
-                    for (unsigned int x = xStart; x < xEnd; ++x) {
-                        unsigned int pixelIndex = (x + (y * width)) * 4;
-
-                        newImage.m_pixels.push_back(src[pixelIndex + 0]);
-                        newImage.m_pixels.push_back(src[pixelIndex + 1]);
-                        newImage.m_pixels.push_back(src[pixelIndex + 2]);
-                        newImage.m_pixels.push_back(src[pixelIndex + 3]);
-                    }
+        for (unsigned int row = 0; row < rows; row++) {
+            for (unsigned int column = 0; column < columns; column++) {
+                auto& chunk = returnVector.emplace_back();
+                chunk.m_size = sf::Vector2<uint>(chunkSize, chunkSize);
+                chunk.m_pixels.resize(rowBytes * chunkSize);
+                for (int y = 0; y < chunkSize; y++) {
+                    auto from = ((row * chunkSize + y) * image.m_size.x + column * chunkSize) * 4;
+                    std::copy_n(image.m_pixels.data() + from, rowBytes, chunk.m_pixels.data() + y * rowBytes);
                 }
-
-                returnVector.push_back(std::move(newImage));
             }
         }
 
@@ -181,21 +164,12 @@ namespace sdk::Resources {
         
         for (unsigned int idx = 0; idx < images.size(); ++idx) {
             const sf::Image& chunk = images[idx];
-            unsigned int cx = idx % xChunks; // horizontal position in chunks
-            unsigned int cy = idx / xChunks; // vertical position in chunks
-
-            for (unsigned int y = 0; y < chunk.m_size.y; ++y) {
-                for (unsigned int x = 0; x < chunk.m_size.x; ++x) {
-                    unsigned int srcIndex = (y * chunk.m_size.x + x) * 4;
-                    unsigned int destX = cx * chunkSize + x;
-                    unsigned int destY = cy * chunkSize + y;
-                    unsigned int destIndex = (destY * width + destX) * 4;
-
-                    returnImage.m_pixels[destIndex + 0] = chunk.m_pixels[srcIndex + 0];
-                    returnImage.m_pixels[destIndex + 1] = chunk.m_pixels[srcIndex + 1];
-                    returnImage.m_pixels[destIndex + 2] = chunk.m_pixels[srcIndex + 2];
-                    returnImage.m_pixels[destIndex + 3] = chunk.m_pixels[srcIndex + 3];
-                }
+            unsigned int left = (idx % xChunks) * chunkSize;
+            unsigned int top = (idx / xChunks) * chunkSize;
+            for (unsigned int y = 0; y < chunk.m_size.y; y++) {
+                auto to = ((top + y) * width + left) * 4;
+                auto bytes = chunk.m_size.x * 4;
+                std::copy_n(chunk.m_pixels.data() + y * bytes, bytes, returnImage.m_pixels.data() + to);
             }
         }
 
@@ -259,7 +233,7 @@ namespace sdk::Resources {
 		GetTexture = reinterpret_cast<GetTextureFn>(moduleBaseAddress + 0x34CB20);
 		LoadSpriteTexture = reinterpret_cast<LoadSpriteTextureFn>(moduleBaseAddress + 0x3B9F00);
 
-        Utils::CreateHook(reinterpret_cast<void**>(reinterpret_cast<GetTextureFn>(moduleBaseAddress + 0x34CB20)), &GetTextureDetour, reinterpret_cast<void**>(&pOriginalGetTexture));
+        Utils::CreateHook(reinterpret_cast<void*>(GetTexture), &GetTextureDetour, reinterpret_cast<void**>(&pOriginalGetTexture));
 
         static SafetyHookMid resourceInitializedHook = safetyhook::create_mid(reinterpret_cast<void*>(moduleBaseAddress + 0x33CA41), resourceInitializedDetour); // Main after line 670
 

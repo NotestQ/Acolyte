@@ -20,7 +20,7 @@ namespace sdk::Net {
 }
 
 namespace sdk::ExtraData {
-    // Release any stored handles and stop using extra data here, Attach can't create more during shutdown
+    // Release your handles here, Attach can't create more during shutdown
     ACOLYTE_API extern sigslot::signal<> OnShutdown;
 
     struct LocalStorage {};
@@ -63,46 +63,42 @@ namespace sdk::ExtraData {
         void (*read)(T&, std::string_view) = nullptr;
     };
 
+    namespace detail {
+        template<class T>
+        Codec MakeCodec(std::string name, Storage<T> storage) {
+            Codec codec{typeid(T).raw_name(), std::move(name), storage.save, storage.replicate,
+                []() -> std::shared_ptr<void> { return std::make_shared<T>(); }};
+            if (storage.copy) codec.copy = [copy = storage.copy](void* from, void* to) {
+                copy(*static_cast<T*>(from), *static_cast<T*>(to));
+            };
+            if (storage.write) codec.write = [write = storage.write](void* data) {
+                return write(*static_cast<T*>(data));
+            };
+            if (storage.read) codec.read = [read = storage.read](void* data, std::string_view bytes) {
+                read(*static_cast<T*>(data), bytes);
+            };
+            return codec;
+        }
+    }
+
     // Saves and multiplayer use this name to find the same storage again. write can return binary data
     template<class T>
     bool Register(std::string name, Storage<T> storage) {
         if ((storage.save || storage.replicate) && (!storage.read || !storage.write)) return false;
-        detail::Codec codec{typeid(T).raw_name(), std::move(name), storage.save, storage.replicate,
-            []() -> std::shared_ptr<void> { return std::make_shared<T>(); }};
-        if (storage.copy) {
-            codec.copy = [copy = storage.copy](void* from, void* to) {
-                copy(*static_cast<T*>(from), *static_cast<T*>(to));
-            };
-        }
-        if (storage.write) {
-            codec.write = [write = storage.write](void* data) {
-                return write(*static_cast<T*>(data));
-            };
-        }
-        if (storage.read) {
-            codec.read = [read = storage.read](void* data, std::string_view bytes) {
-                read(*static_cast<T*>(data), bytes);
-            };
-        }
-        return detail::RegisterCodec(std::move(codec));
+        return detail::RegisterCodec(detail::MakeCodec(std::move(name), storage));
     }
 
     template<class T>
     bool RegisterShared(std::string name, bool save, Storage<T> storage) {
         if (!storage.write || !storage.read) return false;
-        detail::Codec codec{typeid(T).raw_name(), std::move(name), save, false,
-            []() -> std::shared_ptr<void> { return std::make_shared<T>(); }};
-        codec.write = [write = storage.write](void* data) { return write(*static_cast<T*>(data)); };
-        codec.read = [read = storage.read](void* data, std::string_view bytes) { read(*static_cast<T*>(data), bytes); };
-        if (storage.copy) codec.copy = [copy = storage.copy](void* from, void* to) {
-            copy(*static_cast<T*>(from), *static_cast<T*>(to));
-        };
+        storage.save = save;
+        storage.replicate = false;
         void(*assign)(void*, void*) = nullptr;
         if constexpr (std::is_move_assignable_v<T>) assign = +[](void* from, void* to) {
             *static_cast<T*>(to) = std::move(*static_cast<T*>(from));
         };
-        if (!assign && !codec.copy) return false;
-        return detail::RegisterSharedCodec(std::move(codec), assign);
+        if (!assign && !storage.copy) return false;
+        return detail::RegisterSharedCodec(detail::MakeCodec(std::move(name), storage), assign);
     }
 
     namespace detail {
@@ -174,9 +170,8 @@ namespace sdk::ExtraData {
         }
     }
 
-    // A client gets an empty handle until the host supplies the initial shared value. Call Attach or Find again
-    // Calling Attach again returns the same data. Mods sharing T should include the same definition
-    // Call from a game callback while the owner is alive, access to T's fields isn't locked
+    // If the host hasn't sent the shared data yet, use the callback below or call Attach again later
+    // Use the same definition of T in mods that share it. Change its fields from a game callback
     template<typename T, typename Owner>
     Attachment<T, Owner> Attach(Owner* owner, ::Player* player = nullptr) {
         return GetAttachment<true, T>(owner, player, false);

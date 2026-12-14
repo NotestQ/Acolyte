@@ -137,8 +137,7 @@ static NetMenuReturnValue __fastcall netMenuStepDetour(NetMenu* menu, void*) {
     if (action >= NETMENU_HOST && action <= NETMENU_JOIN_LOBBY) {
         if (auto error = Multiplayer::GetNetworkError()) {
             menu->loading = false;
-            menu->overlayDialogString = error;
-            menu->overlayDialogFrames = 300;
+            Multiplayer::ShowLobbyDialog(*menu, error);
             return NETMENU_NONE;
         }
     }

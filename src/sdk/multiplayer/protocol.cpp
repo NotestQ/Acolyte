@@ -4,6 +4,7 @@
 #include <safetyhook.hpp>
 #include "core.h"
 #include "loader_settings.h"
+#include <byte_hash.h>
 #include "multiplayer.h"
 #include <gameplay_patches.h>
 #include "toml.hpp"
@@ -244,9 +245,7 @@ void __fastcall modLobbyJoinedDetour(Client* clientThis, void*, LobbyEnter_t* re
         auto status = GetLobbyModStatus(clientThis->steamIDLobby);
         if (!status.label.empty()) {
             Disconnect(clientThis);
-            auto menu = clientThis->netMenu;
-            menu->overlayDialogString = LobbyModDetails(status);
-            menu->overlayDialogFrames = 300;
+            Multiplayer::ShowLobbyDialog(*clientThis->netMenu, LobbyModDetails(status));
             return;
         }
     }
@@ -255,14 +254,10 @@ void __fastcall modLobbyJoinedDetour(Client* clientThis, void*, LobbyEnter_t* re
 
 static std::string ConnectionVersion(uint64_t gameplay) {
     if (loadedMods.empty() && !gameplay) return networkVersion;
-    uint64_t hash = 14695981039346656037ull;
+    Fnv64 hash;
     auto add = [&](std::string_view value) {
-        for (unsigned char c : value) {
-            hash ^= c;
-            hash *= 1099511628211ull;
-        }
-        hash ^= 255;
-        hash *= 1099511628211ull;
+        hash.Add(value);
+        hash.Add(255);
     };
     add(networkVersion);
     for (auto& mod : loadedMods) {
@@ -272,8 +267,8 @@ static std::string ConnectionVersion(uint64_t gameplay) {
     if (gameplay) add(std::to_string(gameplay));
     // Keep the hash short enough for the version field in the connect request
     std::string version = "mp5-";
-    for (int i = 0; i < 11; ++i, hash >>= 6)
-        version += "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_"[hash & 63];
+    for (int i = 0; i < 11; ++i, hash.value >>= 6)
+        version += "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_"[hash.value & 63];
     return version;
 }
 
@@ -342,8 +337,7 @@ static void __fastcall beginIpConnectionDetour(Client* client, void*, sf::IpAddr
         if (client->netState != CLIENT_DISCONNECTED) Disconnect(client);
         if (client->netMenu) {
             client->netMenu->loading = false;
-            client->netMenu->overlayDialogString = error;
-            client->netMenu->overlayDialogFrames = 300;
+            Multiplayer::ShowLobbyDialog(*client->netMenu, error);
         }
         return;
     }
@@ -386,8 +380,7 @@ static bool ReservedSeat(ClientConnectionData* connection) {
 }
 
 static bool CanRequestSpectator(Server& server) {
-    using sdk::detail::PatchPoint;
-    if (Multiplayer::vanillaHost || !HasGameplayPatches(PatchPoint::LobbyAdmitPrefix, PatchPoint::LobbyAdmitPostfix)) return false;
+    if (Multiplayer::vanillaHost || !HasGameplayPatches(sdk::Lobby::Admit)) return false;
     int occupied = 0;
     for (auto connection : server.clientData)
         if (connection && (connection->active || ReservedSeat(connection))) ++occupied;
@@ -419,7 +412,7 @@ static AuthenticateFn pOriginalAuthenticate = nullptr;
 static void __fastcall admitDetour(Server* server, void*, bool authenticated, uint slot, bool reconnect) {
     using sdk::detail::PatchPoint;
     if (Multiplayer::GetNetworkError()) authenticated = false;
-    if (!authenticated || !HasGameplayPatches(PatchPoint::LobbyAdmitPrefix, PatchPoint::LobbyAdmitPostfix))
+    if (!authenticated || !HasGameplayPatches(sdk::Lobby::Admit))
         return pOriginalAuthenticate(server, authenticated, slot, reconnect);
     auto& connections = reconnect ? server->clientData : server->pendingClientData;
     if (slot >= connections.size() || !connections[slot] || !connections[slot]->active)
@@ -510,6 +503,11 @@ void readPaletteChoiceDetour(SafetyHookContext& ctx) {
 }
 
 namespace Multiplayer {
+    void ShowLobbyDialog(NetMenu& menu, std::string text) {
+        menu.overlayDialogString = std::move(text);
+        menu.overlayDialogFrames = 300;
+    }
+
     std::atomic<bool> vanillaHost = false;
     bool vanillaClient = false;
     WriteBitsFn WriteBits = nullptr;

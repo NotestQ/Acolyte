@@ -52,7 +52,7 @@ void removeSkeletonSkillDetour(SafetyHookContext& ctx) {
 sdk::Player::UpdateStatsFn pOriginalUpdateStats = nullptr;
 void __fastcall updateStatsDetour(::Player* playerThis, void*, bool param_1, bool clientOverride) {
 	using sdk::detail::PatchPoint;
-	if (!HasGameplayPatches(PatchPoint::RecalculateStatsPrefix, PatchPoint::RecalculateStatsPostfix))
+	if (!HasGameplayPatches(sdk::Player::RecalculateStats))
 		return pOriginalUpdateStats(playerThis, NULL, param_1, clientOverride);
 	sdk::StatsUpdate update{*playerThis};
 	Dispatch(PatchPoint::RecalculateStatsPrefix, update);

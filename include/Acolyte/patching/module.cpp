@@ -23,5 +23,10 @@ extern "C" __declspec(dllexport) void __cdecl AcolyteRegisterPatchesV2() {
         if (first.file != second.file) return first.file < second.file;
         return first.order < second.order;
     });
+    // Two source files can include the same tagged function from a header
+    auto duplicates = std::ranges::unique(entries, [](auto& first, auto& second) {
+        return first.file == second.file && first.order == second.order;
+    });
+    entries.erase(duplicates.begin(), duplicates.end());
     for (auto& entry : entries) entry.load();
 }

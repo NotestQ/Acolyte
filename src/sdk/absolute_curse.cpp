@@ -84,7 +84,7 @@ static void skeletonToPlayer(Player& player, sdk::PlayerForm to) {
     }
 }
 
-// Leave the low two bytes for wand charges. In the high two bytes, 1 is cursed and 2 onwards is the slot to restore
+// Wand charges use the low two bytes. The high two store 1 for a curse or slot + 2 to re-equip
 static uint packCurse(Item& item) {
     auto curse = FindCurse(item);
     return curse ? uint(curse->slot + 2) << 16 : 0;
@@ -93,8 +93,7 @@ static uint packCurse(Item& item) {
 static void unpackCurse(Item& item, uint charges) {
     int value = charges >> 16;
     if (value < 1 || value > int(sdk::EquipSlot::Ranged) + 2) return;
-    auto curse = FindCurse(item);
-    if (!curse) curse = sdk::ExtraData::Attach<AbsoluteCurse>(&item);
+    auto curse = sdk::ExtraData::Attach<AbsoluteCurse>(&item);
     item.droppable = false;
     curse->slot = value - 2;
 }

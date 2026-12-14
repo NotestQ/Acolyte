@@ -20,6 +20,7 @@
 #include <mod_net.h>
 #include <loadout.h>
 #include <save_selections.h>
+#include <scoped_value.h>
 
 namespace Extra = sdk::ExtraData::detail;
 
@@ -54,6 +55,16 @@ static std::map<std::string, SaveExtras> loadedExtras;
 static std::mutex saveNoticeMutex;
 static std::vector<std::string> saveNotices;
 
+static void RememberSaveExtras(const std::string& filename, SaveExtras extras) {
+    if (extras.players.empty() && extras.modData.empty()) loadedExtras.erase(filename);
+    else loadedExtras.insert_or_assign(filename, std::move(extras));
+}
+
+static std::optional<std::string> TemporarySave(const std::filesystem::path& filename) {
+    // The save menu reads every file in gamesaves, keep temporary ones in a subfolder
+    return Utils::CreateTemporaryFile((filename.parent_path() / ".acolyte").string());
+}
+
 static void ShowSaveNotices(Client* client, Input*) {
     std::vector<std::string> notices;
     {
@@ -62,10 +73,7 @@ static void ShowSaveNotices(Client* client, Input*) {
     }
     for (auto& text : notices) {
         DebugMessage(client, text);
-        if (client->netMenu && client->netMenu->open) {
-            client->netMenu->overlayDialogString = text;
-            client->netMenu->overlayDialogFrames = 300;
-        }
+        if (client->netMenu && client->netMenu->open) Multiplayer::ShowLobbyDialog(*client->netMenu, text);
     }
 }
 
@@ -156,9 +164,7 @@ bool __fastcall saveAllPlayersDetour(GameSave* saveThis, void*, std::string* fil
     }
 
     std::string destination = *filename;
-    // The save menu reads every file in gamesaves, keep temporary ones in a subfolder
-    auto directory = (std::filesystem::path(destination).parent_path() / ".acolyte").string();
-    auto mainFile = Utils::CreateTemporaryFile(directory);
+    auto mainFile = TemporarySave(destination);
     if (!mainFile) return false;
     std::string extraFile = *mainFile + ".players-extra";
     bool saved = pOriginalSaveFile(saveThis, &*mainFile);
@@ -180,10 +186,7 @@ bool __fastcall saveAllPlayersDetour(GameSave* saveThis, void*, std::string* fil
         DeleteFileA(mainFile->c_str());
         return false;
     }
-    if (capturedExtras.players.empty() && capturedExtras.modData.empty())
-        loadedExtras.erase(destination);
-    else
-        loadedExtras[destination] = capturedExtras;
+    RememberSaveExtras(destination, capturedExtras);
     return true;
 }
 
@@ -245,8 +248,7 @@ static bool ReadSaveExtras(std::string& filename, std::string& extractedFile, Sa
 
 bool __fastcall loadAllPlayersDetour(GameSave* saveThis, void*, std::string* filename) {
     std::string source = *filename;
-    auto directory = (std::filesystem::path(source).parent_path() / ".acolyte").string();
-    auto mainFile = Utils::CreateTemporaryFile(directory);
+    auto mainFile = TemporarySave(source);
     if (!mainFile) return false;
     std::string extractedFile = *mainFile + ".players-reading";
 
@@ -276,10 +278,7 @@ bool __fastcall loadAllPlayersDetour(GameSave* saveThis, void*, std::string* fil
         loadedExtras.erase(source);
         return false;
     }
-    if (extras.players.empty() && extras.modData.empty())
-        loadedExtras.erase(source);
-    else
-        loadedExtras[source] = std::move(extras);
+    RememberSaveExtras(source, std::move(extras));
     return true;
 }
 
@@ -291,34 +290,19 @@ void checkLobbySaveDetour(SafetyHookContext& ctx) {
     // Hide saves with mod data or extra players in a vanilla lobby
     // Client::loadGameSaveData checks AL before adding the save to the list
     auto& save = client->gameSave;
-    for (auto& player : save.m_playerData) {
-        if (player.playerClass == NUM_PLAYER_CLASSES) continue;
-        if (player.playerClass > NUM_PLAYER_CLASSES || player.bg >= NUM_BACKGROUNDS) {
-            ctx.eax = 0;
-            return;
-        }
-        for (auto& affinity : player.affinities) {
-            if (affinity.affinityType >= NUM_AFFINITY_TYPES) {
-                ctx.eax = 0;
-                return;
-            }
-        }
-    }
-    if (loadedExtras.contains(save.m_loadedFileName)) ctx.eax = 0;
+    if (!SaveSelections::IsVanilla(save) || loadedExtras.contains(save.m_loadedFileName)) ctx.eax = 0;
 }
 
 InitializeSaveFn pOriginalInitializeSave = nullptr;
 void __fastcall initializeAllPlayersDetour(GameSave* saveThis, void*, GameEngine* engine) {
     // The load menu copies GameSave, use the filename to find the extra players
     auto found = loadedExtras.find(saveThis->m_loadedFileName);
-    auto previousExtras = restoringExtras;
-    restoringExtras = found == loadedExtras.end() ? nullptr : &found->second;
-    bool wasRestoring = restoringLoadout;
-    restoringLoadout = true;
-    ModNet::BeginRun(*engine);
-    pOriginalInitializeSave(saveThis, engine);
-    restoringLoadout = wasRestoring;
-    restoringExtras = previousExtras;
+    {
+        ScopedValue extraPlayers(restoringExtras, found == loadedExtras.end() ? nullptr : &found->second);
+        ScopedValue loading(restoringLoadout, true);
+        ModNet::BeginRun(*engine);
+        pOriginalInitializeSave(saveThis, engine);
+    }
     found = loadedExtras.find(saveThis->m_loadedFileName);
     if (found == loadedExtras.end() || found->second.modData.empty()) return;
     auto& data = found->second.modData;

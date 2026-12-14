@@ -25,24 +25,38 @@ struct DataKey {
         if (local != other.local) return local < other.local;
         return player.owner_before(other.player);
     }
-    bool HasPlayer() const { return player.owner_before(std::weak_ptr<::Player>{}) || std::weak_ptr<::Player>{}.owner_before(player); }
+    bool HasPlayer() const {
+        // An expired player still has its own key
+        std::weak_ptr<::Player> empty;
+        return player.owner_before(empty) || empty.owner_before(player);
+    }
 };
 
+using ExtraEntries = std::map<DataKey, std::shared_ptr<void>>;
 struct ObjectData {
     std::weak_ptr<void> lifetime;
     bool inventory = false;
-    std::map<DataKey, std::shared_ptr<void>> extras;
+    ExtraEntries extras;
     std::map<std::string, std::string> received;
+};
+struct ExtraLocation {
+    ObjectData& owner;
+    ExtraEntries::value_type& entry;
+};
+struct RegisteredType {
+    std::string name;
+    bool shared;
+    void(*assign)(void*, void*);
 };
 
 static std::mutex dataMutex;
 static std::map<void*, ObjectData> objects;
-static std::map<void*, void*> extraOwners;
+static std::map<void*, ExtraLocation> extraOwners;
 static std::map<std::pair<void*, DataKey>, DWORD> creating;
 static std::condition_variable dataReady;
 static bool shuttingDown;
 static std::map<std::string, Extra::Codec> codecs;
-static std::map<std::string, void(*)(void*, void*)> sharedTypes;
+static std::map<std::string, RegisteredType> types;
 using CopyItem = std::shared_ptr<Item>*(__fastcall*)(std::shared_ptr<Item>*, Item*);
 static CopyItem copyItem;
 
@@ -58,7 +72,7 @@ static void LinkExtra(std::shared_ptr<void>& owner, const DataKey& type, std::sh
     object.inventory |= inventory;
     auto extra = object.extras.emplace(type, data).first;
     try {
-        extraOwners.emplace(data.get(), owner.get());
+        extraOwners.emplace(data.get(), ExtraLocation{object, *extra});
     } catch (...) {
         object.extras.erase(extra);
         throw;
@@ -71,21 +85,13 @@ static auto UnlinkExtras(decltype(objects)::iterator found) {
     return objects.extract(found);
 }
 
-static void removeData(void* owner) {
+static void destroyExtras(SafetyHookContext& ctx) {
     // An extra's destructor can call Find, release the lock before destroying it
     decltype(objects)::node_type oldData;
     std::lock_guard lock(dataMutex);
-    auto found = objects.find(owner);
+    auto found = objects.find(reinterpret_cast<void*>(ctx.ecx));
     if (found != objects.end())
         oldData = UnlinkExtras(found);
-}
-
-static void entityDestroyDetour(SafetyHookContext& ctx) {
-    removeData(reinterpret_cast<Entity*>(ctx.ecx));
-}
-
-static void inventoryDestroyDetour(SafetyHookContext& ctx) {
-    removeData(reinterpret_cast<Inventory*>(ctx.ecx));
 }
 
 static void clearData() {
@@ -113,14 +119,17 @@ namespace sdk::ExtraData::detail {
         std::lock_guard lock(dataMutex);
         if (shuttingDown) return false;
         auto existing = codecs.find(codec.name);
-        if (existing != codecs.end()) return shared && sharedTypes.contains(codec.type) &&
-            existing->second.type == codec.type && existing->second.save == codec.save;
-        for (auto& [name, existing] : codecs) {
-            if (existing.type == codec.type) return false;
+        if (existing != codecs.end()) return shared && existing->second.type == codec.type &&
+            existing->second.save == codec.save && types.at(codec.type).shared;
+        auto [registered, added] = types.try_emplace(codec.type, codec.name, shared, assign);
+        if (!added) return false;
+        try {
+            codecs.emplace(registered->second.name, std::move(codec));
+        } catch (...) {
+            types.erase(registered);
+            throw;
         }
-        auto name = codec.name;
-        if (shared) { sharedTypes.emplace(codec.type, assign); ModNet::Enable(); }
-        codecs.emplace(std::move(name), std::move(codec));
+        if (shared) ModNet::Enable();
         return true;
     }
 
@@ -150,41 +159,43 @@ namespace sdk::ExtraData::detail {
     static std::shared_ptr<void> Acquire(std::shared_ptr<void>, bool, const DataKey&,
         std::shared_ptr<void>(*)(), bool* created = nullptr, std::shared_ptr<void> initial = {});
     static std::optional<SharedRecord> GetRecord(void*, const std::string&, bool* shared = nullptr);
+    static void ReadEntry(const std::shared_ptr<void>& owner, const std::string& name, const std::string& bytes,
+        bool network, bool inventory, const std::shared_ptr<::Player>& player = {}, bool local = false) {
+        Codec codec;
+        {
+            std::lock_guard lock(dataMutex);
+            auto found = codecs.find(name);
+            if (found == codecs.end() || !(network ? found->second.replicate : found->second.save)) return;
+            codec = found->second;
+        }
+        auto data = Acquire(owner, inventory, {codec.type, player, local}, codec.create);
+        if (!data) return;
+        if (network) {
+            std::lock_guard lock(dataMutex);
+            auto object = objects.find(owner.get());
+            if (object == objects.end()) return;
+            auto& received = object->second.received;
+            auto last = received.find(name);
+            if (last != received.end() && last->second == bytes) return;
+        }
+        try { codec.read(data.get(), bytes); }
+        catch (const std::exception& error) {
+            extraDataLogger.LogError("Could not read " + name + ": " + error.what());
+            return;
+        }
+        if (network) {
+            std::lock_guard lock(dataMutex);
+            // clearData can remove the owner before the mod's read callback returns
+            auto object = objects.find(owner.get());
+            if (object != objects.end()) object->second.received[name] = bytes;
+        } else if (!local) {
+            if (auto record = GetRecord(data.get(), codec.type)) SubmitRecord(*record, false);
+        }
+    }
+
     void Read(std::shared_ptr<void> owner, const Records& records, bool network, bool inventory) {
         if (!owner) return;
-        for (auto& [name, bytes] : records) {
-            Codec codec;
-            {
-                std::lock_guard lock(dataMutex);
-                auto found = codecs.find(name);
-                if (found == codecs.end() || !(network ? found->second.replicate : found->second.save)) continue;
-                codec = found->second;
-            }
-            auto data = Acquire(owner, inventory, {codec.type}, codec.create);
-            if (!data) continue;
-            if (network) {
-                std::lock_guard lock(dataMutex);
-                auto object = objects.find(owner.get());
-                if (object == objects.end()) continue;
-                auto& received = object->second.received;
-                auto last = received.find(name);
-                if (last != received.end() && last->second == bytes) continue;
-            }
-            try { codec.read(data.get(), bytes); }
-            catch (const std::exception& error) {
-                extraDataLogger.LogError("Could not read " + name + ": " + error.what());
-                continue;
-            }
-            if (!network) {
-                if (auto record = GetRecord(data.get(), codec.type)) SubmitRecord(*record, false);
-            }
-            if (network) {
-                std::lock_guard lock(dataMutex);
-                // clearData can remove the owner before the mod's read callback returns
-                auto object = objects.find(owner.get());
-                if (object != objects.end()) object->second.received[name] = bytes;
-            }
-        }
+        for (auto& [name, bytes] : records) ReadEntry(owner, name, bytes, network, inventory);
     }
 
     bool HasReplicatedData() {
@@ -224,13 +235,7 @@ namespace sdk::ExtraData::detail {
     }
 
     std::shared_ptr<void> FindData(std::shared_ptr<void> lifetime, std::string type) {
-        if (!lifetime) return {};
-        std::lock_guard lock(dataMutex);
-        auto found = objects.find(lifetime.get());
-        if (found == objects.end() || found->second.lifetime.expired()) return {};
-        auto extra = found->second.extras.find({type});
-        if (extra == found->second.extras.end()) return {};
-        return extra->second;
+        return Acquire(std::move(lifetime), false, {std::move(type)}, nullptr);
     }
 
     static std::shared_ptr<void> Acquire(std::shared_ptr<void> lifetime, bool inventory, const DataKey& type,
@@ -238,8 +243,6 @@ namespace sdk::ExtraData::detail {
         if (!lifetime) return {};
         decltype(objects)::node_type oldData;
         std::shared_ptr<void> data;
-        auto key = std::make_pair(lifetime.get(), type);
-        auto thread = GetCurrentThreadId();
         std::unique_lock lock(dataMutex);
 
         if (!create) {
@@ -248,6 +251,8 @@ namespace sdk::ExtraData::detail {
             auto found = object->second.extras.find(type);
             return found == object->second.extras.end() ? nullptr : found->second;
         }
+        auto key = std::make_pair(lifetime.get(), type);
+        auto thread = GetCurrentThreadId();
         while (!shuttingDown && creating.contains(key)) {
             // A constructor can attach another type, but can't wait for one already being constructed
             for (auto& [pending, creator] : creating)
@@ -296,24 +301,20 @@ namespace sdk::ExtraData::detail {
 
     static std::optional<SharedRecord> GetRecord(void* extra, const std::string& type, bool* shared) {
         std::lock_guard lock(dataMutex);
-        bool registered = sharedTypes.contains(type);
-        if (shared) *shared = registered;
-        if (!registered) return {};
-        auto address = extraOwners.find(extra);
-        if (address == extraOwners.end()) return {};
-        auto object = objects.find(address->second);
-        if (object == objects.end()) return {};
-        auto owner = object->second.lifetime.lock();
-        if (!owner) return {};
-        for (auto& [key, data] : object->second.extras) {
-            if (key.local || key.type != type || data.get() != extra) continue;
-            auto player = key.player.lock();
-            if (key.HasPlayer() && !player) return {};
-            for (auto& [name, codec] : codecs) {
-                if (codec.type == type) return SharedRecord{owner, object->second.inventory, player, name, data, codec};
-            }
-        }
-        return {};
+        auto registered = types.find(type);
+        bool isShared = registered != types.end() && registered->second.shared;
+        if (shared) *shared = isShared;
+        if (!isShared) return {};
+        auto found = extraOwners.find(extra);
+        if (found == extraOwners.end()) return {};
+        auto& object = found->second.owner;
+        auto& [key, data] = found->second.entry;
+        if (key.local || key.type != type) return {};
+        auto owner = object.lifetime.lock();
+        auto player = key.player.lock();
+        if (!owner || (key.HasPlayer() && !player)) return {};
+        auto& name = registered->second.name;
+        return SharedRecord{std::move(owner), object.inventory, std::move(player), name, data, codecs.at(name)};
     }
 
     bool Publish(std::shared_ptr<void> data, std::string type) {
@@ -324,20 +325,15 @@ namespace sdk::ExtraData::detail {
     bool CanDeliver(const std::shared_ptr<void>& owner, void* data) {
         std::lock_guard lock(dataMutex);
         auto found = extraOwners.find(data);
-        return !shuttingDown && found != extraOwners.end() && found->second == owner.get();
+        return !shuttingDown && found != extraOwners.end() && found->second.owner.lifetime.lock() == owner;
     }
 
     bool CacheHandle(const std::shared_ptr<void>& handle) {
         std::lock_guard lock(dataMutex);
         auto found = extraOwners.find(handle.get());
         if (found == extraOwners.end()) return false;
-        for (auto& [key, data] : objects.at(found->second).extras) {
-            if (data.get() == handle.get()) {
-                data = handle;
-                return true;
-            }
-        }
-        return false;
+        found->second.entry.second = handle;
+        return true;
     }
 
     static std::shared_ptr<void> AccessData(std::shared_ptr<void> owner, bool inventory, std::shared_ptr<::Player> player,
@@ -373,9 +369,11 @@ namespace sdk::ExtraData::detail {
         {
             std::lock_guard lock(dataMutex);
             auto found = codecs.find(name);
-            if (found == codecs.end() || !sharedTypes.contains(found->second.type)) return {};
+            if (found == codecs.end()) return {};
+            auto& type = types.at(found->second.type);
+            if (!type.shared) return {};
             codec = found->second;
-            assign = sharedTypes.at(codec.type);
+            assign = type.assign;
         }
         try {
             if (create) {
@@ -397,14 +395,24 @@ namespace sdk::ExtraData::detail {
         }
     }
 
+    struct SavedScope {
+        Records key;
+        std::function<std::string(void*)> write;
+        std::shared_ptr<void> data;
+    };
+
     Records WriteScopes(std::shared_ptr<void> owner, const SavedPlayers& players) {
-        std::vector<std::pair<Records, std::pair<Codec, std::shared_ptr<void>>>> entries;
+        std::vector<SavedScope> entries;
         {
             std::lock_guard lock(dataMutex);
             auto found = objects.find(owner.get());
             if (found == objects.end()) return {};
             for (auto& [key, data] : found->second.extras) {
                 if (!key.local && !key.HasPlayer()) continue;
+                auto type = types.find(key.type);
+                if (type == types.end()) continue;
+                auto& codec = codecs.at(type->second.name);
+                if (!codec.save) continue;
                 Records scope;
                 if (key.local) scope["local"] = "1";
                 if (key.HasPlayer()) {
@@ -413,15 +421,12 @@ namespace sdk::ExtraData::detail {
                     if (!player || slot == players.end()) continue;
                     scope["player"] = std::to_string(slot - players.begin());
                 }
-                for (auto& [name, codec] : codecs) {
-                    if (codec.type != key.type || !codec.save) continue;
-                    scope["name"] = name;
-                    entries.push_back({scope, {codec, data}});
-                }
+                scope["name"] = codec.name;
+                entries.push_back({std::move(scope), codec.write, data});
             }
         }
         Records result;
-        for (auto& [scope, entry] : entries) result.emplace(Pack(scope), entry.first.write(entry.second.get()));
+        for (auto& entry : entries) result.emplace(Pack(entry.key), entry.write(entry.data.get()));
         return result;
     }
 
@@ -429,13 +434,6 @@ namespace sdk::ExtraData::detail {
         for (auto& [packed, bytes] : records) {
             Records scope;
             if (!Unpack(packed, scope) || !scope.contains("name")) continue;
-            Codec codec;
-            {
-                std::lock_guard lock(dataMutex);
-                auto found = codecs.find(scope.at("name"));
-                if (found == codecs.end() || !found->second.save) continue;
-                codec = found->second;
-            }
             auto slot = scope.find("player");
             std::shared_ptr<::Player> player;
             if (slot != scope.end()) {
@@ -446,26 +444,15 @@ namespace sdk::ExtraData::detail {
             }
             bool local = scope.contains("local");
             if (!player && !local) continue;
-            auto data = Acquire(owner, inventory, {codec.type, player, local}, codec.create);
-            if (!data) continue;
-            try { codec.read(data.get(), bytes); }
-            catch (const std::exception& error) { extraDataLogger.LogError(error.what()); continue; }
-            if (!local) {
-                if (auto record = GetRecord(data.get(), codec.type)) SubmitRecord(*record, false);
-            }
+            ReadEntry(owner, scope.at("name"), bytes, false, inventory, player, local);
         }
     }
 
     std::shared_ptr<void> FindOwner(void* extra, std::string type) {
         std::lock_guard lock(dataMutex);
-        auto address = extraOwners.find(extra);
-        if (address == extraOwners.end()) return {};
-        auto object = objects.find(address->second);
-        if (object == objects.end()) return {};
-        for (auto& [key, data] : object->second.extras)
-            if (key.type == type && data.get() == extra)
-                return object->second.lifetime.lock();
-        return {};
+        auto found = extraOwners.find(extra);
+        if (found == extraOwners.end() || found->second.entry.first.type != type) return {};
+        return found->second.owner.lifetime.lock();
     }
 }
 
@@ -474,8 +461,8 @@ namespace sdk::ExtraData {
 
     void InitExtraData() {
         Utils::CreateHook(reinterpret_cast<void*>(moduleBaseAddress + 0x2151A0), copyItemDetour, reinterpret_cast<void**>(&copyItem));
-        static SafetyHookMid entityDestroyHook = Utils::CreateMidHook(reinterpret_cast<void*>(moduleBaseAddress + 0x1A7880), entityDestroyDetour);
-        static SafetyHookMid inventoryDestroyHook = Utils::CreateMidHook(reinterpret_cast<void*>(moduleBaseAddress + 0x209130), inventoryDestroyDetour);
+        static SafetyHookMid entityDestroyHook = Utils::CreateMidHook(reinterpret_cast<void*>(moduleBaseAddress + 0x1A7880), destroyExtras);
+        static SafetyHookMid inventoryDestroyHook = Utils::CreateMidHook(reinterpret_cast<void*>(moduleBaseAddress + 0x209130), destroyExtras);
 
         auto gameAtExit = reinterpret_cast<int(__cdecl*)(void(__cdecl*)())>(moduleBaseAddress + 0x4CD34E);
         if (gameAtExit(clearData) != 0) {

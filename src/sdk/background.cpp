@@ -4,11 +4,11 @@
 #include <Acolyte/logger.h>
 #include <Acolyte/ui.h>
 #include <resource_cache.h>
+#include <content_registry.h>
 #include <Vagante/save.h>
 #include <loadout.h>
 #include <sdk_registry.h>
 #include <save_selections.h>
-#include <unordered_map>
 #include <algorithm>
 #include <array>
 #undef LoadIcon
@@ -16,11 +16,10 @@
 namespace fs = std::filesystem;
 
 namespace sdk::Background {
-    static std::unordered_map<std::string, ModdedBackground> ModdedBackgroundMap;
-    static std::vector<std::string> ModdedBackgroundList;
+    static ContentRegistry<ModdedBackground> backgrounds;
 
     std::vector<std::string> GetRegisteredNames() {
-        return ModdedBackgroundList;
+        return backgrounds.Names();
     }
 }
 
@@ -30,6 +29,7 @@ static uintptr_t moduleBaseAddress = (uintptr_t)GetModuleHandleA(NULL);
 using UpdateBackgroundTextFn = void(__thiscall*)(::Background* backgroundThis);
 static UpdateBackgroundTextFn pOriginalUpdateBackgroundText = nullptr;
 using UpdateClassBackgroundsFn = void(__thiscall*)(PlayerMenu* menuThis);
+static auto UpdateClassBackgrounds = reinterpret_cast<UpdateClassBackgroundsFn>(moduleBaseAddress + 0x31CE80);
 static UpdateClassBackgroundsFn pOriginalUpdateClassBackgrounds = nullptr;
 
 void __fastcall updateBackgroundTextDetour(::Background* backgroundThis, void*) {
@@ -55,8 +55,10 @@ void availableBackgroundsDetour(SafetyHookContext& ctx) {
     auto& backgrounds = *reinterpret_cast<sdk::Background::BackgroundList*>(ctx.ebx);
     int classIndex = ctx.edx;
     bool unlockAll = *reinterpret_cast<bool*>(ctx.ebp + 8);
-    for (auto& name : sdk::Background::ModdedBackgroundList) {
-        auto& background = sdk::Background::ModdedBackgroundMap.at(name);
+    auto& entries = sdk::Background::backgrounds.entries;
+    size_t count = entries.size(); // A checker can register another background
+    for (size_t i = 0; i < count; i++) {
+        auto& background = entries[i];
         bool shown = true;
         bool unlocked = unlockAll || background.unlocked;
         // The server asks for all backgrounds, don't use the host's unlocks for other players
@@ -167,54 +169,40 @@ void saveBackgroundDetour(SafetyHookContext& ctx) {
 
 namespace sdk::Background {
     sigslot::signal<int, BackgroundList&, bool> OnGetAvailable;
-    static std::vector<ModdedBackground*> assetLoadQueue;
-
     static void LoadQueuedAssets() {
-        if (assetLoadQueue.empty() || !sdk::Resources::ResourcesInitialized) return;
-        std::vector<ModdedBackground*> pending;
-        pending.swap(assetLoadQueue);
-        for (auto background : pending) background->LoadIcon();
+        for (auto background : backgrounds.TakeQueuedAssets()) background->LoadIcon();
     }
 
     ModdedBackground* ModdedBackground::LoadIcon() {
-        if (_iconLoaded) return this;
-        int frame = sdk::Resources::AppendTextureFrame("gui/character_menu/background_icons.png", (mod_path / "icon.png").string(), 24);
-        if (frame >= 0) {
-            iconFrame = frame;
-            _iconLoaded = true;
-        }
+        if (!_iconLoaded)
+            _iconLoaded = Resources::LoadIconFrame(iconFrame, "gui/character_menu/background_icons.png", mod_path, 24);
         return this;
     }
 
     ModdedBackground* ModdedBackground::LoadAssets() {
-        assetLoadQueue.push_back(this);
+        backgrounds.assetLoadQueue.push_back(this);
         return this;
     }
 
-    static std::optional<ModdedBackground*> RegisterInternal(fs::path backgroundPath, std::string displayName, bool loadAssets) {
+    std::optional<ModdedBackground*> RegisterFromPath(fs::path backgroundPath, std::string displayName, bool loadAssets) {
         if (!fs::is_directory(backgroundPath)) {
             backgroundLogger.LogError("Background folder does not exist: " + backgroundPath.string());
             return std::nullopt;
         }
 
-        if (ModdedBackgroundMap.contains(displayName)) {
+        if (auto existing = backgrounds.Find(displayName)) {
             backgroundLogger.LogWarning("Background already registered: " + displayName);
-            return &ModdedBackgroundMap.at(displayName);
+            return existing;
         }
 
         // BackgroundType is a byte in players, saves and snapshots
-        if (NUM_BACKGROUNDS + ModdedBackgroundList.size() > 255) {
+        if (NUM_BACKGROUNDS + backgrounds.entries.size() > 255) {
             backgroundLogger.LogError("No background IDs left for: " + displayName);
             return std::nullopt;
         }
 
-        auto& background = ModdedBackgroundMap[displayName];
-        background.name = displayName;
-        background.moddedindex = ModdedBackgroundList.size();
-        background.index = NUM_BACKGROUNDS + background.moddedindex;
+        auto& background = backgrounds.Add(displayName, backgroundPath, NUM_BACKGROUNDS);
         SaveSelections::Register(SaveSelections::Background, background.index, displayName);
-        background.mod_path = backgroundPath;
-        ModdedBackgroundList.push_back(displayName);
 
         backgroundLogger.LogDebug("Registered background '" + displayName + "' at game index " + std::to_string(background.index));
         if (loadAssets)
@@ -227,17 +215,9 @@ namespace sdk::Background {
     }
 
     std::optional<ModdedBackground*> Register(std::string backgroundName, std::string displayName, bool loadAssets) {
-        auto callingModulePath = Utils::GetCallingModule();
-        if (!callingModulePath) {
-            backgroundLogger.LogError("Failed to detect calling module for background: " + displayName);
-            return std::nullopt;
-        }
-        fs::path modFolder = fs::path(*callingModulePath).parent_path();
-        return RegisterInternal(modFolder / "backgrounds" / backgroundName, displayName, loadAssets);
-    }
-
-    std::optional<ModdedBackground*> RegisterFromPath(fs::path customPath, std::string displayName, bool loadAssets) {
-        return RegisterInternal(customPath, displayName, loadAssets);
+        auto path = GetContentPath("backgrounds", backgroundName);
+        if (!path) return std::nullopt;
+        return RegisterFromPath(*path, displayName, loadAssets);
     }
 
     // Older mods import Register with a path under this name
@@ -246,10 +226,7 @@ namespace sdk::Background {
     }
 
     std::optional<ModdedBackground*> GetByName(std::string displayName) {
-        auto found = ModdedBackgroundMap.find(displayName);
-        if (found != ModdedBackgroundMap.end())
-            return &found->second;
-        return std::nullopt;
+        return backgrounds.Find(displayName);
     }
 
     std::optional<ModdedBackground*> GetByIndex(int gameIndex) {
@@ -258,9 +235,7 @@ namespace sdk::Background {
     }
 
     std::optional<ModdedBackground*> GetByModdedIndex(int moddedIndex) {
-        if (moddedIndex >= 0 && (uint)moddedIndex < ModdedBackgroundList.size())
-            return &ModdedBackgroundMap.at(ModdedBackgroundList[moddedIndex]);
-        return std::nullopt;
+        return backgrounds.Find(moddedIndex);
     }
 
     bool IsModdedBackground(int gameIndex) {
@@ -268,14 +243,14 @@ namespace sdk::Background {
     }
 
     void Refresh(PlayerMenu* menu) {
-        updateClassBackgroundsDetour(menu, nullptr);
+        UpdateClassBackgrounds(menu);
     }
 
     void InitBackground() {
         backgroundLogger.LogDebug("Initializing Background system...");
         Utils::CreateHook(reinterpret_cast<void*>(moduleBaseAddress + 0xF9890),
             &updateBackgroundTextDetour, reinterpret_cast<void**>(&pOriginalUpdateBackgroundText));
-        Utils::CreateHook(reinterpret_cast<void*>(moduleBaseAddress + 0x31CE80),
+        Utils::CreateHook(reinterpret_cast<void*>(UpdateClassBackgrounds),
             &updateClassBackgroundsDetour, reinterpret_cast<void**>(&pOriginalUpdateClassBackgrounds));
         static SafetyHookMid backgroundClassHook = Utils::CreateMidHook(reinterpret_cast<void*>(moduleBaseAddress + 0x3BDE9F), backgroundClassDetour);
         static SafetyHookMid availableBackgroundsHook = Utils::CreateMidHook(reinterpret_cast<void*>(moduleBaseAddress + 0x3BDEDA), availableBackgroundsDetour);
@@ -288,8 +263,7 @@ namespace sdk::Background {
         static SafetyHookMid backgroundCursorHook = Utils::CreateMidHook(reinterpret_cast<void*>(moduleBaseAddress + 0x3140E8), backgroundCursorDetour);
         static SafetyHookMid backgroundDetailsHook = Utils::CreateMidHook(reinterpret_cast<void*>(moduleBaseAddress + 0x3142AC), backgroundDetailsDetour);
 
-        sdk::Resources::OnResourceInitialized.connect(LoadQueuedAssets);
-        sdk::UI::OnStep.connect([](Client*, Input*) { LoadQueuedAssets(); });
+        ConnectAssetLoader(LoadQueuedAssets);
         backgroundLogger.LogDebug("Background system initialized!");
     }
 

@@ -1,5 +1,5 @@
 #include "loader_settings.h"
-#include "toml.hpp"
+#include "toml_list.h"
 #include <Acolyte/utils.h>
 #include <fstream>
 #include <algorithm>
@@ -24,27 +24,14 @@ namespace Loader {
         return {};
     }
 
-    static std::vector<std::string> ReadList(toml::node_view<toml::node> node) {
-        std::vector<std::string> result;
-        auto list = node.as_array();
-        if (!list) return result;
-        for (auto& entry : *list) {
-            auto text = entry.value<std::string>();
-            if (text && std::find(result.begin(), result.end(), *text) == result.end())
-                result.push_back(*text);
-        }
-        return result;
-    }
-
     std::vector<ModManifest> GetMods(LoaderSettings& value, bool enabledOnly) {
         auto mods = availableMods;
         std::stable_sort(mods.begin(), mods.end(), [&](auto& first, auto& second) {
-            return std::find(value.modOrder.begin(), value.modOrder.end(), first.name) <
-                std::find(value.modOrder.begin(), value.modOrder.end(), second.name);
+            return std::ranges::find(value.modOrder, first.name) < std::ranges::find(value.modOrder, second.name);
         });
         if (enabledOnly) {
             std::erase_if(mods, [&](auto& mod) {
-                return std::find(value.disabledMods.begin(), value.disabledMods.end(), mod.name) != value.disabledMods.end() ||
+                return std::ranges::contains(value.disabledMods, mod.name) ||
                     mod.name == "MultiplayerExtendedFixed" || mod.name == "MultiplayerExtended" || mod.name == "MoreMultiplayer";
             });
         }
@@ -57,9 +44,9 @@ namespace Loader {
         if (fs::exists(path)) {
             try {
                 auto data = toml::parse_file(path.string());
-                settings.disabledMods = ReadList(data["disabled_mods"]);
-                settings.modOrder = ReadList(data["mod_order"]);
-                settings.packs = ReadList(data["resource_packs"]);
+                settings.disabledMods = ReadStringList(data["disabled_mods"]);
+                settings.modOrder = ReadStringList(data["mod_order"]);
+                settings.packs = ReadStringList(data["resource_packs"]);
             }
             catch (toml::parse_error&) {
                 settingsError = "Couldn't read Acolyte/config/loader.toml";

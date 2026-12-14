@@ -1,5 +1,6 @@
 #include <gameplay_patches.h>
 #include <mod_net.h>
+#include <module_handle.h>
 #include <algorithm>
 #include <array>
 #include <atomic>
@@ -21,9 +22,7 @@ static void SortPatches(PatchList& list) {
 
 void sdk::detail::AddPatchV2(PatchPoint point, PatchFunction callback, Priority priority) {
     if (!callback || size_t(point) >= patches.size()) return;
-    HMODULE module = nullptr;
-    GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
-        reinterpret_cast<LPCSTR>(callback), &module);
+    auto module = ModuleFromAddress(reinterpret_cast<const void*>(callback));
     std::lock_guard lock(registration);
     auto& entry = patches[size_t(point)];
     auto previous = entry.load();
@@ -38,13 +37,13 @@ void LoadGameplayPatches(HMODULE module, std::string name) {
         std::lock_guard lock(registration);
         if (std::find(modules.begin(), modules.end(), module) != modules.end()) return;
         modules.push_back(module);
-        // A mod can register patches while LoadLibrary is still running
+        // DllMain can register patches before we know this mod's load order
         for (auto& entry : patches) {
-            if (auto previous = entry.load()) {
-                auto next = std::make_shared<PatchList>(*previous);
-                SortPatches(*next);
-                entry.store(next);
-            }
+            auto previous = entry.load();
+            if (!previous || std::ranges::find(*previous, module, &RegisteredPatch::module) == previous->end()) continue;
+            auto next = std::make_shared<PatchList>(*previous);
+            SortPatches(*next);
+            entry.store(next);
         }
     }
     auto load = reinterpret_cast<void(__cdecl*)()>(GetProcAddress(module, "AcolyteRegisterPatchesV2"));

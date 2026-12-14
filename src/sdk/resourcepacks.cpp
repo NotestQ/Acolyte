@@ -5,7 +5,9 @@
 #include <cstring>
 #include <string_view>
 #include <unordered_set>
+#include "byte_hash.h"
 #include "loader_settings.h"
+#include "scoped_value.h"
 #include "sdk_registry.h"
 
 static uintptr_t moduleBaseAddress = (uintptr_t)GetModuleHandleA(NULL);
@@ -64,12 +66,12 @@ static bool IsMediaBlock(const std::string& name) {
 }
 
 static uint64_t GameplayHash(ResourceArchive& archive, std::unordered_set<std::string>& replaced, bool rooms, bool attacks) {
-    uint64_t hash = 14695981039346656037ull;
+    Fnv64 hash;
     bool changed = false;
     auto add = [&](std::string_view bytes) {
         changed = true;
-        hash = (hash ^ bytes.size()) * 1099511628211ull;
-        for (unsigned char byte : bytes) hash = (hash ^ byte) * 1099511628211ull;
+        hash.Add(bytes.size());
+        hash.Add(bytes);
     };
     if (rooms) {
         add("rooms");
@@ -88,7 +90,7 @@ static uint64_t GameplayHash(ResourceArchive& archive, std::unordered_set<std::s
         }
     }
     if (!changed) return 0;
-    return hash == 0 || hash == UINT64_MAX ? 1 : hash;
+    return hash.value == 0 || hash.value == UINT64_MAX ? 1 : hash.value;
 }
 
 void loadResourcePacksDetour(SafetyHookContext& ctx) {
@@ -109,9 +111,10 @@ void loadResourcePacksDetour(SafetyHookContext& ctx) {
             continue;
         }
         auto pack = new ResourceArchive{};
-        packPath = path.data();
-        LoadArchive(pack);
-        packPath = nullptr;
+        {
+            ScopedValue usePack(packPath, path.data());
+            LoadArchive(pack);
+        }
         if (pack->loaded) {
             ApplyPackBlocks(archive, pack, replaced);
             ApplyPackText(archive->roomData, pack->roomData, replacedRooms);

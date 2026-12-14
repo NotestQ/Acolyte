@@ -25,8 +25,10 @@ struct EquipAttempt {
 };
 
 static thread_local EquipAttempt* activeEquip;
-static thread_local bool receivingItems;
-static thread_local Item* forcedReplay;
+struct EquipReplay {
+    Item* forcedItem = nullptr;
+};
+static thread_local EquipReplay* replay;
 static thread_local Item* restoringItem;
 
 static std::shared_ptr<Item> Equipped(Inventory& inventory, EquipSlot slot) {
@@ -46,9 +48,9 @@ static bool BeginEquip(EquipAttempt& equip, std::shared_ptr<Item> item, EquipSlo
         equip.overrideCurse = true;
         return true;
     }
-    if (receivingItems) {
-        equip.overrideCurse = forcedReplay == item.get();
-        forcedReplay = nullptr;
+    if (replay) {
+        equip.overrideCurse = replay->forcedItem == item.get();
+        replay->forcedItem = nullptr;
         return true;
     }
     sdk::PatchDecision decision;
@@ -63,7 +65,7 @@ static bool BeginEquip(EquipAttempt& equip, std::shared_ptr<Item> item, EquipSlo
 }
 
 static void EndEquip(EquipAttempt& equip) {
-    if (!equip.item || receivingItems) return;
+    if (!equip.item || replay) return;
     sdk::EquipPostfix postfix{{equip.inventory, *equip.player, *equip.item, equip.outgoing.get(), equip.slot, equip.allowed},
         !equip.denied && Equipped(equip.inventory, equip.slot) == equip.item};
     Dispatch(PatchPoint::EquipPostfix, postfix);
@@ -92,11 +94,11 @@ static void inventoryEquipPrefix(SafetyHookContext& ctx) {
 }
 
 static void __fastcall useItemAtDetour(Inventory* inventory, void*, int x, int y, bool useOnInventory, bool noEffects) {
-    if (!restoringItem && !(receivingItems && forcedReplay) && !HasGameplayPatches(PatchPoint::EquipPrefix, PatchPoint::EquipPostfix))
+    if (!restoringItem && !(replay && replay->forcedItem) && !HasGameplayPatches(sdk::Inventory::Equip))
         return useItemAt(inventory, x, y, useOnInventory, noEffects);
     EquipAttempt equip{*inventory};
     {
-        PatchScope scope(activeEquip, equip);
+        ScopedValue scope(activeEquip, &equip);
         useItemAt(inventory, x, y, useOnInventory, noEffects);
     }
     EndEquip(equip);
@@ -104,12 +106,12 @@ static void __fastcall useItemAtDetour(Inventory* inventory, void*, int x, int y
 
 bool RestoreCursedEquipment(Inventory& inventory, std::shared_ptr<Item> item) {
     if (!item) return false;
-    PatchScope scope(restoringItem, *item);
+    ScopedValue scope(restoringItem, item.get());
     return EquipItem(inventory, item);
 }
 
 static void Cycle(Inventory* inventory, EquipSlot slot, CycleFn original) {
-    if (!HasGameplayPatches(PatchPoint::EquipPrefix, PatchPoint::EquipPostfix)) return original(inventory);
+    if (!HasGameplayPatches(sdk::Inventory::Equip)) return original(inventory);
     bool melee = slot == EquipSlot::Melee;
     auto& items = melee ? inventory->meleeWeapons : inventory->rangedWeapons;
     if (items.size() <= 1) return original(inventory);
@@ -120,7 +122,7 @@ static void Cycle(Inventory* inventory, EquipSlot slot, CycleFn original) {
         item = items[(index + 1) % items.size()].item.lock();
     EquipAttempt equip{*inventory};
     {
-        PatchScope scope(activeEquip, equip);
+        ScopedValue scope(activeEquip, &equip);
         if (BeginEquip(equip, item, slot)) original(inventory);
     }
     EndEquip(equip);
@@ -130,15 +132,13 @@ static void __fastcall cycleMeleeDetour(Inventory* inventory, void*) { Cycle(inv
 static void __fastcall cycleRangedDetour(Inventory* inventory, void*) { Cycle(inventory, EquipSlot::Ranged, cycleRanged); }
 
 static bool __fastcall parseItemsDetour(Client* client, void*, Message& message) {
-    bool previous = receivingItems;
-    auto previousForce = forcedReplay;
-    forcedReplay = nullptr;
-    receivingItems = true;
-    bool result = parseItems(client, message);
-    receivingItems = previous;
-    forcedReplay = previousForce;
-    if (result) ReadSessionData(*client, message);
-    return result;
+    EquipReplay packet;
+    {
+        ScopedValue scope(replay, &packet);
+        if (!parseItems(client, message)) return false;
+    }
+    ReadSessionData(*client, message);
+    return true;
 }
 
 static bool OverrideCurse(uintptr_t outgoing) {
@@ -169,9 +169,10 @@ static void sendEquipEvent(SafetyHookContext& ctx) {
     }
 }
 static void receiveEquipEvent(SafetyHookContext& ctx) {
+    if (!replay) return;
     auto item = reinterpret_cast<Item*>(ctx.edi);
     int targetId = *reinterpret_cast<int*>(ctx.ebp - 0x60);
-    forcedReplay = targetId >= 0 && item->netId == targetId ? item : nullptr;
+    replay->forcedItem = targetId >= 0 && item->netId == targetId ? item : nullptr;
 }
 
 static void InitEquipPatches() {

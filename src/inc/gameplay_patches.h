@@ -1,21 +1,9 @@
 #pragma once
 #include <Acolyte/patches.h>
+#include <scoped_value.h>
 #include <windows.h>
 
-template<class T>
-struct PatchScope {
-    T*& current;
-    T* previous;
-    PatchScope(T*& current, T& value) : current(current), previous(current) { current = &value; }
-    ~PatchScope() { current = previous; }
-};
-
-struct HealingSource {
-    static thread_local Entity* current;
-    Entity* previous;
-    HealingSource(Entity* source) : previous(current) { current = source; }
-    ~HealingSource() { current = previous; }
-};
+extern thread_local Entity* healingSource;
 
 struct RegisteredPatch {
     sdk::detail::PatchFunction callback;
@@ -28,7 +16,14 @@ using PatchList = std::vector<RegisteredPatch>;
 void LoadGameplayPatches(HMODULE module, std::string name = "Acolyte");
 std::shared_ptr<PatchList> GetGameplayPatches(sdk::detail::PatchPoint point);
 bool HasGameplayPatches(sdk::detail::PatchPoint prefix, sdk::detail::PatchPoint postfix);
+
+template<class Before, class After, sdk::detail::PatchPoint prefix, sdk::detail::PatchPoint postfix>
+bool HasGameplayPatches(sdk::detail::Target<Before, After, prefix, postfix>) {
+    return HasGameplayPatches(prefix, postfix);
+}
+
 using AddEntityFn = void(__thiscall*)(Level*, const std::shared_ptr<Entity>&);
+extern AddEntityFn AddEntity;
 bool DropMonsterItem(Level* level, const std::shared_ptr<Entity>& entity, uintptr_t caller, AddEntityFn add);
 
 template<class Event>

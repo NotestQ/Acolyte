@@ -14,10 +14,10 @@ static UnitHurtFn originalUnitHurt;
 static HealFn originalHeal;
 static bool(__thiscall* playerIsDead)(Player*);
 
-thread_local Entity* HealingSource::current;
+thread_local Entity* healingSource;
 
 void sdk::Unit::Heal(::Unit& unit, int amount, ::Entity* source) {
-    HealingSource healing(source);
+    ScopedValue healing(healingSource, source);
     using HealUnit = void(__thiscall*)(::Unit*, int);
     reinterpret_cast<HealUnit*>(unit.vtable)[0x6C / sizeof(void*)](&unit, amount);
 }
@@ -54,7 +54,7 @@ namespace {
 }
 
 static void observeDeath(Unit& unit, DamageEventMeta* hit = nullptr) {
-    if (!HasGameplayPatches(PatchPoint::UnitDeathPrefix, PatchPoint::UnitDeathPostfix)) return;
+    if (!HasGameplayPatches(sdk::Unit::Death)) return;
     auto player = unit.type == TYPE_PLAYER ? static_cast<Player*>(&unit) : nullptr;
     if (unit.clientSide && !player) return;
     auto data = sdk::ExtraData::Find<LastDeath>(&unit);
@@ -79,7 +79,7 @@ static void observeDeath(Unit& unit, DamageEventMeta* hit = nullptr) {
 
 static void playerDeath(SafetyHookContext& ctx) {
     auto player = reinterpret_cast<Player*>(ctx.edi);
-    if (!ResolvesPlayerHit(player) || !HasGameplayPatches(PatchPoint::UnitDeathPrefix, PatchPoint::UnitDeathPostfix)) return;
+    if (!ResolvesPlayerHit(player) || !HasGameplayPatches(sdk::Unit::Death)) return;
     // Player::hurt can lose the source when it copies the hit
     auto resolved = *reinterpret_cast<DamageEventMeta*>(ctx.ebp - 0xB4);
     auto original = *reinterpret_cast<DamageEventMeta**>(ctx.ebp + 8);
@@ -95,7 +95,7 @@ static void deathAtStep(SafetyHookContext& ctx) {
 
 static int __fastcall hurtDetour(Player* player, void*, DamageEventMeta& incoming) {
     // The server replays the client's hit and restores the player's HP afterwards
-    if (!ResolvesPlayerHit(player) || !HasGameplayPatches(PatchPoint::HurtPrefix, PatchPoint::HurtPostfix))
+    if (!ResolvesPlayerHit(player) || !HasGameplayPatches(sdk::Player::Hurt))
         return originalHurt(player, incoming);
 
     DamageEventMeta meta = incoming;
@@ -119,10 +119,10 @@ static int __fastcall hurtDetour(Player* player, void*, DamageEventMeta& incomin
 static int __fastcall unitHurtDetour(Unit* unit, void*, DamageEventMeta& incoming) {
     Player* player = unit->type == TYPE_PLAYER ? static_cast<Player*>(unit) : nullptr;
     bool resolvesHit = player ? ResolvesPlayerHit(player) : !unit->clientSide;
-    bool patchHurt = resolvesHit && HasGameplayPatches(PatchPoint::UnitHurtPrefix, PatchPoint::UnitHurtPostfix);
-    bool applyToUnit = resolvesHit && HasGameplayPatches(PatchPoint::UnitApplyDamagePrefix, PatchPoint::UnitApplyDamagePostfix);
-    bool applyToPlayer = player && resolvesHit && HasGameplayPatches(PatchPoint::ApplyDamagePrefix, PatchPoint::ApplyDamagePostfix);
-    bool trackDeath = resolvesHit && HasGameplayPatches(PatchPoint::UnitDeathPrefix, PatchPoint::UnitDeathPostfix);
+    bool patchHurt = resolvesHit && HasGameplayPatches(sdk::Unit::Hurt);
+    bool applyToUnit = resolvesHit && HasGameplayPatches(sdk::Unit::ApplyDamage);
+    bool applyToPlayer = player && resolvesHit && HasGameplayPatches(sdk::Player::ApplyDamage);
+    bool trackDeath = resolvesHit && HasGameplayPatches(sdk::Unit::Death);
     if (!patchHurt && !applyToUnit && !applyToPlayer && !trackDeath && !currentHit)
         return originalUnitHurt(unit, incoming);
 
@@ -144,7 +144,7 @@ static int __fastcall unitHurtDetour(Unit* unit, void*, DamageEventMeta& incomin
     UnitHit hit{unit, applyToPlayer ? player : nullptr, applyToUnit};
     int result;
     {
-        PatchScope scope(currentHit, hit);
+        ScopedValue scope(currentHit, &hit);
         result = originalUnitHurt(unit, meta);
     }
     if (trackDeath && previousHp > 0 && (unit->die || unit->hp <= 0)) {
@@ -163,7 +163,7 @@ static int __fastcall unitHurtDetour(Unit* unit, void*, DamageEventMeta& incomin
 static void applyDamagePrefix(SafetyHookContext& ctx) {
     auto unit = reinterpret_cast<Unit*>(ctx.edi);
     if (!currentHit || currentHit->unit != unit) return;
-    // Unit::hurt keeps its copy of DamageEventMeta here and replaces damageAmount with the calculated damage
+    // Unit::hurt has already applied defenses to damageAmount here
     auto& meta = *reinterpret_cast<DamageEventMeta*>(ctx.ebp - 0xD0);
     currentHit->calculated = meta.damageAmount;
     if (currentHit->applyToUnit) {
@@ -193,13 +193,13 @@ static void applyDamagePostfix(SafetyHookContext& ctx) {
 }
 
 static void __fastcall healDetour(Player* player, void*, int amount) {
-    if (player->clientSide || !HasGameplayPatches(PatchPoint::HealPrefix, PatchPoint::HealPostfix))
+    if (player->clientSide || !HasGameplayPatches(sdk::Player::Heal))
         return originalHeal(player, amount);
-    sdk::Healing prefix{*player, amount, HealingSource::current};
+    sdk::Healing prefix{*player, amount, healingSource};
     bool heal = Decide<sdk::HealPrefix>(PatchPoint::HealPrefix, prefix);
     float previousHp = player->hp;
     if (heal) originalHeal(player, amount);
-    sdk::HealPostfix postfix{*player, amount, (std::max)(0.f, player->hp - previousHp), !heal, HealingSource::current};
+    sdk::HealPostfix postfix{*player, amount, (std::max)(0.f, player->hp - previousHp), !heal, healingSource};
     Dispatch(PatchPoint::HealPostfix, postfix);
 }
 

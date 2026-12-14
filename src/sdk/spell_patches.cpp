@@ -11,10 +11,13 @@ using StartCastFn = void(__thiscall*)(Player*);
 using UseSkillFn = void(__vectorcall*)(Player*, void*, float, float, bool);
 using SpellStepFn = void(__thiscall*)(SpellEntity*);
 using ImpactFn = void(__thiscall*)(Projectile*, const std::shared_ptr<Entity>&);
+static uintptr_t moduleBaseAddress = (uintptr_t)GetModuleHandleA(NULL);
+static auto GetCurrentSkill = reinterpret_cast<Skill*(__thiscall*)(Player*)>(moduleBaseAddress + 0x2D7050);
+AddEntityFn AddEntity = reinterpret_cast<AddEntityFn>(moduleBaseAddress + 0x24AFC0);
 static StartCastFn startCast;
 static UseSkillFn useSkill;
 static SpellStepFn step;
-static AddEntityFn addEntity;
+static AddEntityFn pOriginalAddEntity;
 static ImpactFn impact;
 
 struct ActiveCast {
@@ -26,7 +29,7 @@ struct ActiveCast {
 static thread_local ActiveCast* currentCast;
 
 static void __fastcall startCastDetour(Player* player, void*) {
-    if (player->clientSide || !HasGameplayPatches(PatchPoint::StartCastPrefix, PatchPoint::StartCastPostfix))
+    if (player->clientSide || !HasGameplayPatches(sdk::Player::StartCast))
         return startCast(player);
     sdk::CastAttempt cast{*player};
     bool allowed = Decide<sdk::CastPrefix>(PatchPoint::StartCastPrefix, cast);
@@ -37,14 +40,14 @@ static void __fastcall startCastDetour(Player* player, void*) {
 
 static void __vectorcall useSkillDetour(Player* player, void*, float, float strength, bool rod) {
     ActiveCast active{};
-    PatchScope scope(currentCast, active);
-    if (player->clientSide || player->currSkill >= player->skills.size() ||
-        (!HasGameplayPatches(PatchPoint::UseSkillPrefix, PatchPoint::UseSkillPostfix) &&
-         !HasGameplayPatches(PatchPoint::SkillCooldownPrefix, PatchPoint::SkillCooldownPostfix) &&
-         !HasGameplayPatches(PatchPoint::CastRecoveryPrefix, PatchPoint::CastRecoveryPostfix)))
+    ScopedValue scope(currentCast, &active);
+    if (player->clientSide ||
+        (!HasGameplayPatches(sdk::Player::UseSkill) &&
+         !HasGameplayPatches(sdk::Player::SkillCooldown) &&
+         !HasGameplayPatches(sdk::Player::CastRecovery)))
         return useSkill(player, nullptr, 0, strength, rod);
-    auto skill = player->skills[player->currSkill];
-    if (!skill || !skill->equipped) return useSkill(player, nullptr, 0, strength, rod);
+    auto skill = GetCurrentSkill(player);
+    if (!skill) return useSkill(player, nullptr, 0, strength, rod);
     auto original = skill->skillType;
     auto type = original;
     sdk::SkillUse cast{*player, *skill, type, strength, rod};
@@ -84,14 +87,14 @@ static void chooseSkill(SafetyHookContext& ctx) {
 }
 
 static void skillCooldown(SafetyHookContext& ctx) {
-    if (!currentCast || !currentCast->player || !HasGameplayPatches(PatchPoint::SkillCooldownPrefix, PatchPoint::SkillCooldownPostfix)) return;
+    if (!currentCast || !currentCast->player || !HasGameplayPatches(sdk::Player::SkillCooldown)) return;
     auto& player = *currentCast->player;
     int frames = int(ctx.eax);
     sdk::SkillCooldown cooldown{{player, currentCast->type, currentCast->equippedType}, frames};
     Dispatch(PatchPoint::SkillCooldownPrefix, cooldown);
     // A prefix can remove the skill before useSkill writes its timer
-    if (std::find(player.skills.begin(), player.skills.end(), reinterpret_cast<Skill*>(ctx.edi)) == player.skills.end()) {
-        ctx.eip = uintptr_t(GetModuleHandleA(nullptr)) + 0x2D853D;
+    if (!std::ranges::contains(player.skills, reinterpret_cast<Skill*>(ctx.edi))) {
+        ctx.eip = moduleBaseAddress + 0x2D853D;
         return;
     }
     ctx.eax = (std::max)(0, frames);
@@ -99,7 +102,7 @@ static void skillCooldown(SafetyHookContext& ctx) {
 }
 
 static void castRecovery(SafetyHookContext& ctx) {
-    if (!currentCast || !currentCast->player || !HasGameplayPatches(PatchPoint::CastRecoveryPrefix, PatchPoint::CastRecoveryPostfix)) return;
+    if (!currentCast || !currentCast->player || !HasGameplayPatches(sdk::Player::CastRecovery)) return;
     unsigned frames = ctx.eax;
     sdk::CastRecovery recovery{{*currentCast->player, currentCast->type, currentCast->equippedType}, frames};
     Dispatch(PatchPoint::CastRecoveryPrefix, recovery);
@@ -109,9 +112,9 @@ static void castRecovery(SafetyHookContext& ctx) {
 
 static void __fastcall stepDetour(SpellEntity* spell, void*) {
     if (spell->clientSide) return step(spell);
-    HealingSource source(spell);
-    bool first = !spell->frameCounter && HasGameplayPatches(PatchPoint::FirstStepPrefix, PatchPoint::FirstStepPostfix);
-    bool each = HasGameplayPatches(PatchPoint::StepPrefix, PatchPoint::StepPostfix);
+    ScopedValue healing(healingSource, spell);
+    bool first = !spell->frameCounter && HasGameplayPatches(sdk::SpellEntity::FirstStep);
+    bool each = HasGameplayPatches(sdk::SpellEntity::Step);
     if (!first && !each) return step(spell);
     auto caster = spell->caster;
     sdk::SpellStep event{*spell, spell->spellType, caster.get()};
@@ -124,19 +127,19 @@ static void __fastcall stepDetour(SpellEntity* spell, void*) {
 
 static void __fastcall addEntityDetour(Level* level, void*, const std::shared_ptr<Entity>& entity) {
     if (CollectStartingEntity(level, entity)) return;
-    if (DropMonsterItem(level, entity, uintptr_t(_ReturnAddress()), addEntity)) return;
+    if (DropMonsterItem(level, entity, uintptr_t(_ReturnAddress()), pOriginalAddEntity)) return;
     if (!entity || entity->type != TYPE_PROJECTILE || level->clientSide ||
-        !HasGameplayPatches(PatchPoint::SpawnPrefix, PatchPoint::SpawnPostfix))
-        return addEntity(level, entity);
+        !HasGameplayPatches(sdk::Projectile::Spawn))
+        return pOriginalAddEntity(level, entity);
     auto projectile = std::static_pointer_cast<Projectile>(entity);
     sdk::ProjectileSpawn spawn{*projectile, projectile->projectileType, *level};
     Dispatch(PatchPoint::SpawnPrefix, spawn);
-    addEntity(level, projectile);
+    pOriginalAddEntity(level, projectile);
     Dispatch(PatchPoint::SpawnPostfix, spawn);
 }
 
 static void __fastcall impactDetour(Projectile* projectile, void*, const std::shared_ptr<Entity>& target) {
-    if (!target || projectile->clientSide || !HasGameplayPatches(PatchPoint::ImpactPrefix, PatchPoint::ImpactPostfix))
+    if (!target || projectile->clientSide || !HasGameplayPatches(sdk::Projectile::Impact))
         return impact(projectile, target);
     auto other = target;
     auto original = other;
@@ -150,14 +153,13 @@ static void __fastcall impactDetour(Projectile* projectile, void*, const std::sh
 }
 
 static void InitSpellPatches() {
-    uintptr_t moduleBaseAddress = (uintptr_t)GetModuleHandleA(NULL);
     Utils::CreateHook(reinterpret_cast<void*>(moduleBaseAddress + 0x2D19B0), startCastDetour, reinterpret_cast<void**>(&startCast));
     Utils::CreateHook(reinterpret_cast<void*>(moduleBaseAddress + 0x2D7080), useSkillDetour, reinterpret_cast<void**>(&useSkill));
     static SafetyHookMid skillHook = Utils::CreateMidHook(reinterpret_cast<void*>(moduleBaseAddress + 0x2D729D), chooseSkill);
     static SafetyHookMid cooldownHook = Utils::CreateMidHook(reinterpret_cast<void*>(moduleBaseAddress + 0x2D84D8), skillCooldown);
     static SafetyHookMid recoveryHook = Utils::CreateMidHook(reinterpret_cast<void*>(moduleBaseAddress + 0x2D8540), castRecovery);
     Utils::CreateHook(reinterpret_cast<void*>(moduleBaseAddress + 0x397AE0), stepDetour, reinterpret_cast<void**>(&step));
-    Utils::CreateHook(reinterpret_cast<void*>(moduleBaseAddress + 0x24AFC0), addEntityDetour, reinterpret_cast<void**>(&addEntity));
+    Utils::CreateHook(reinterpret_cast<void*>(AddEntity), addEntityDetour, reinterpret_cast<void**>(&pOriginalAddEntity));
     Utils::CreateHook(reinterpret_cast<void*>(moduleBaseAddress + 0x325140), impactDetour, reinterpret_cast<void**>(&impact));
 }
 SDK_REGISTER(InitSpellPatches);

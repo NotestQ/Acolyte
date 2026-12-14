@@ -23,7 +23,7 @@ namespace sdk::Settings {
         GuiWindow* content = nullptr;
         // The panel owns the controls you add, use menu coordinates x 20 to 620 and y 74 to 292
         sigslot::signal<GuiWindow*> OnCreate;
-        // Read your current values into the controls on the first visit each time the settings menu opens
+        // Fill the controls on the first visit to this tab each time the menu opens
         sigslot::signal<> OnOpen;
         // Save your settings here, Restart also calls OnApply
         sigslot::signal<> OnApply;

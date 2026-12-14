@@ -5,6 +5,7 @@
 #include <Acolyte/logger.h>
 #include <Acolyte/ui.h>
 #include <resource_cache.h>
+#include <content_registry.h>
 #include <sdk_registry.h>
 #include <save_selections.h>
 #include <unordered_map>
@@ -12,18 +13,18 @@
 #include <game_memory.h>
 #include <gameplay_patches.h>
 #include <loadout.h>
-#include <random>
+#include <random_pool.h>
+#include <cmath>
 #include <array>
 #undef LoadIcon
 
 namespace fs = std::filesystem;
 
 namespace sdk::Affinity {
-    static std::unordered_map<std::string, ModdedAffinity> ModdedAffinityMap;
-    static std::vector<std::string> ModdedAffinityList;
+    static ContentRegistry<ModdedAffinity> affinities;
 
     std::vector<std::string> GetRegisteredNames() {
-        return ModdedAffinityList;
+        return affinities.Names();
     }
 }
 
@@ -172,12 +173,8 @@ static void RollAffinities(std::vector<AffinityType>& affinities, std::vector<Af
         return !IsRegisteredAffinity(entry.type) || entry.weight <= 0 || !std::isfinite(entry.weight);
     });
 
-    auto& random = *reinterpret_cast<std::mt19937*>(moduleBaseAddress + 0x780C00);
     while (int(result.size()) < count && !candidates.empty()) {
-        std::vector<double> weights;
-        for (auto entry : candidates) weights.push_back(entry.weight);
-        auto index = std::discrete_distribution<size_t>(weights.begin(), weights.end())(random);
-        auto type = candidates[index].type;
+        auto type = candidates[PickWeighted(candidates)].type;
         result.push_back(type);
         std::erase_if(candidates, [&](auto entry) { return entry.type == type; });
     }
@@ -193,13 +190,11 @@ static void RollAffinities(std::vector<AffinityType>& affinities, std::vector<Af
 
 void randomAffinitiesDetour(SafetyHookContext& ctx) {
     auto& affinities = *reinterpret_cast<std::vector<AffinityType>*>(ctx.ebp - 0x28);
-    for (auto& name : sdk::Affinity::ModdedAffinityList) {
-        auto& affinity = sdk::Affinity::ModdedAffinityMap.at(name);
+    for (auto& affinity : sdk::Affinity::affinities.entries) {
         if (affinity.availableToRandom && !affinity.skills.empty())
             affinities.push_back(static_cast<AffinityType>(affinity.index));
     }
-    using sdk::detail::PatchPoint;
-    if (HasGameplayPatches(PatchPoint::AffinityRollPrefix, PatchPoint::AffinityRollPostfix)) {
+    if (HasGameplayPatches(sdk::Affinity::Roll)) {
         auto& result = **reinterpret_cast<std::vector<AffinityType>**>(ctx.ebp - 0x18);
         RollAffinities(affinities, result);
         ctx.eip = moduleBaseAddress + 0x31E413;
@@ -210,56 +205,42 @@ void randomAffinitiesDetour(SafetyHookContext& ctx) {
 }
 
 namespace sdk::Affinity {
-    static std::vector<ModdedAffinity*> assetLoadQueue;
-
     static void LoadQueuedAssets() {
-        if (assetLoadQueue.empty() || !sdk::Resources::ResourcesInitialized) return;
-        std::vector<ModdedAffinity*> pending;
-        pending.swap(assetLoadQueue);
-        for (auto affinity : pending) affinity->LoadIcon();
+        for (auto affinity : affinities.TakeQueuedAssets()) affinity->LoadIcon();
     }
 
     ModdedAffinity* ModdedAffinity::LoadIcon() {
-        if (_iconLoaded) return this;
-        int frame = sdk::Resources::AppendTextureFrame("affinities/affinity_icons.png", (mod_path / "icon.png").string(), 14);
-        if (frame >= 0) {
-            iconFrame = frame;
-            _iconLoaded = true;
-        }
+        if (!_iconLoaded)
+            _iconLoaded = Resources::LoadIconFrame(iconFrame, "affinities/affinity_icons.png", mod_path, 14);
         return this;
     }
 
     ModdedAffinity* ModdedAffinity::LoadAssets() {
-        assetLoadQueue.push_back(this);
+        affinities.assetLoadQueue.push_back(this);
         return this;
     }
 
-    static std::optional<ModdedAffinity*> RegisterInternal(fs::path affinityPath, std::string displayName, uint levels, bool loadAssets) {
+    std::optional<ModdedAffinity*> RegisterFromPath(fs::path affinityPath, std::string displayName, uint levels, bool loadAssets) {
         if (!fs::is_directory(affinityPath)) {
             affinityLogger.LogError("Affinity folder does not exist: " + affinityPath.string());
             return std::nullopt;
         }
-        if (ModdedAffinityMap.contains(displayName)) {
+        if (auto existing = affinities.Find(displayName)) {
             affinityLogger.LogWarning("Affinity already registered: " + displayName);
-            return &ModdedAffinityMap.at(displayName);
+            return existing;
         }
         if (!levels) {
             affinityLogger.LogError("Affinity needs at least one skill: " + displayName);
             return std::nullopt;
         }
         // Random's affinity IDs are sent as bytes when joining a game
-        if (NUM_AFFINITY_TYPES + ModdedAffinityList.size() > 255) {
+        if (NUM_AFFINITY_TYPES + affinities.entries.size() > 255) {
             affinityLogger.LogError("No affinity IDs left for: " + displayName);
             return std::nullopt;
         }
-        auto& affinity = ModdedAffinityMap[displayName];
-        affinity.name = displayName;
-        affinity.moddedindex = ModdedAffinityList.size();
-        affinity.index = NUM_AFFINITY_TYPES + affinity.moddedindex;
+        auto& affinity = affinities.Add(displayName, affinityPath, NUM_AFFINITY_TYPES);
         SaveSelections::Register(SaveSelections::Affinity, affinity.index, displayName);
         affinity.skills.resize(levels);
-        affinity.mod_path = affinityPath;
-        ModdedAffinityList.push_back(displayName);
         if (loadAssets)
             affinity.LoadAssets();
         return &affinity;
@@ -270,17 +251,9 @@ namespace sdk::Affinity {
     }
 
     std::optional<ModdedAffinity*> Register(std::string affinityName, std::string displayName, uint levels, bool loadAssets) {
-        auto callingModulePath = Utils::GetCallingModule();
-        if (!callingModulePath) {
-            affinityLogger.LogError("Failed to detect calling module for affinity: " + displayName);
-            return std::nullopt;
-        }
-        fs::path modFolder = fs::path(*callingModulePath).parent_path();
-        return RegisterInternal(modFolder / "affinities" / affinityName, displayName, levels, loadAssets);
-    }
-
-    std::optional<ModdedAffinity*> RegisterFromPath(fs::path customPath, std::string displayName, uint levels, bool loadAssets) {
-        return RegisterInternal(customPath, displayName, levels, loadAssets);
+        auto path = GetContentPath("affinities", affinityName);
+        if (!path) return std::nullopt;
+        return RegisterFromPath(*path, displayName, levels, loadAssets);
     }
 
     // Older mods import Register with a path under this name
@@ -289,9 +262,7 @@ namespace sdk::Affinity {
     }
 
     std::optional<ModdedAffinity*> GetByName(std::string displayName) {
-        auto found = ModdedAffinityMap.find(displayName);
-        if (found != ModdedAffinityMap.end()) return &found->second;
-        return std::nullopt;
+        return affinities.Find(displayName);
     }
 
     std::optional<ModdedAffinity*> GetByIndex(int gameIndex) {
@@ -300,9 +271,7 @@ namespace sdk::Affinity {
     }
 
     std::optional<ModdedAffinity*> GetByModdedIndex(int moddedIndex) {
-        if (moddedIndex >= 0 && (uint)moddedIndex < ModdedAffinityList.size())
-            return &ModdedAffinityMap.at(ModdedAffinityList[moddedIndex]);
-        return std::nullopt;
+        return affinities.Find(moddedIndex);
     }
 
     bool IsModdedAffinity(int gameIndex) {
@@ -372,8 +341,7 @@ namespace sdk::Affinity {
         static SafetyHookMid affinityMenuHook = Utils::CreateMidHook(reinterpret_cast<void*>(moduleBaseAddress + 0x311283),
             [](SafetyHookContext& ctx) { CheckAffinitySelection(reinterpret_cast<PlayerMenu*>(ctx.edi)); });
         static SafetyHookMid randomAffinitiesHook = Utils::CreateMidHook(reinterpret_cast<void*>(moduleBaseAddress + 0x31E37C), randomAffinitiesDetour);
-        sdk::Resources::OnResourceInitialized.connect(LoadQueuedAssets);
-        sdk::UI::OnStep.connect([](Client*, Input*) { LoadQueuedAssets(); });
+        ConnectAssetLoader(LoadQueuedAssets);
     }
     SDK_REGISTER(InitAffinity);
 }

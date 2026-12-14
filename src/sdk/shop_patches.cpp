@@ -38,7 +38,7 @@ static int GetPrice(Shop& shop, Item& item, int original) {
         auto stock = sdk::ExtraData::Find<StockPrice>(&item);
         if (stock && stock->shop == shop.netId && stock->price >= 0) return stock->price;
     }
-    if (!HasGameplayPatches(PatchPoint::ShopPricePrefix, PatchPoint::ShopPricePostfix)) return original;
+    if (!HasGameplayPatches(sdk::Shop::Price)) return original;
     auto quote = sdk::ExtraData::Attach<PriceQuote>(&item);
     if (quote->shop.lock().get() == &shop && quote->original == original) return quote->price;
     // The tooltip asks every frame. Keep the same quote for the affordability check and purchase
@@ -58,7 +58,7 @@ static void newVisit(SafetyHookContext& ctx) {
     auto shop = reinterpret_cast<Shop*>(ctx.esi);
     auto shown = sdk::ExtraData::Find<DisplayedPrice>(shop);
     if (shown) shown->item.reset();
-    bool patched = HasGameplayPatches(PatchPoint::ShopPricePrefix, PatchPoint::ShopPricePostfix);
+    bool patched = HasGameplayPatches(sdk::Shop::Price);
     bool publish = shop->serverSide && !Multiplayer::vanillaHost;
     if (!patched && !publish) return;
     // The buyer can only send a purchase request if the price on their screen is affordable
@@ -85,7 +85,7 @@ static void displayPrice(SafetyHookContext& ctx) {
     auto item = *reinterpret_cast<Item**>(ctx.ebp - 0x3AC);
     auto& shop = *reinterpret_cast<Shop*>(ctx.esi);
     ctx.eax = GetPrice(shop, *item, int(ctx.eax));
-    if (HasGameplayPatches(PatchPoint::ShopPricePrefix, PatchPoint::ShopPricePostfix) ||
+    if (HasGameplayPatches(sdk::Shop::Price) ||
         (shop.clientSide && !Multiplayer::vanillaClient))
         *sdk::ExtraData::Attach<DisplayedPrice>(&shop) = {item->weak_from_this(), int(ctx.eax)};
 }
@@ -122,8 +122,8 @@ static std::shared_ptr<Item> Selected(Shop& shop) {
 
 static bool __fastcall buyDetour(Shop* shop, void*, std::shared_ptr<Item> requested) {
     bool remote = requestedPrices && uintptr_t(_ReturnAddress()) == moduleBaseAddress + 0x36E308;
-    if (shop->clientSide || (!remote && !HasGameplayPatches(PatchPoint::ShopBuyPrefix, PatchPoint::ShopBuyPostfix) &&
-        !HasGameplayPatches(PatchPoint::ShopPricePrefix, PatchPoint::ShopPricePostfix))) return buy(shop, requested);
+    if (shop->clientSide || (!remote && !HasGameplayPatches(sdk::Shop::Buy) &&
+        !HasGameplayPatches(sdk::Shop::Price))) return buy(shop, requested);
     auto item = requested ? requested : Selected(*shop);
     if (!item || !shop->level || !shop->level->playerGold) return false;
     auto inStock = [&]() {
@@ -143,7 +143,7 @@ static bool __fastcall buyDetour(Shop* shop, void*, std::shared_ptr<Item> reques
     bool bought = false;
     if (Decide<sdk::PurchasePrefix>(PatchPoint::ShopBuyPrefix, purchase) && offered == price && inStock() &&
         shop->level && shop->level->playerGold && *shop->level->playerGold >= price) {
-        PatchScope scope(purchasing, purchase);
+        ScopedValue scope(purchasing, &purchase);
         bought = buy(shop, requested);
     }
     sdk::PurchaseResult result{purchase, bought};
@@ -174,7 +174,7 @@ static void sendPrice(SafetyHookContext& ctx) {
 static void __fastcall receiveActionsDetour(Server* server, void*, ulong64 peer, int slot, Message* message) {
     if (Multiplayer::vanillaHost) return receiveActions(server, peer, slot, message);
     std::map<int, int> prices;
-    PatchScope scope(requestedPrices, prices);
+    ScopedValue scope(requestedPrices, &prices);
     receiveActions(server, peer, slot, message);
 }
 

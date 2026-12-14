@@ -17,7 +17,7 @@ namespace SaveSelections {
     }
 
     template<class Visit>
-    static bool VisitPlayers(GameSave& save, Visit& visit) {
+    static bool VisitPlayers(GameSave& save, Visit&& visit) {
         for (auto& player : save.m_playerData) {
             if (player.playerClass == NUM_PLAYER_CLASSES) continue;
             if (player.playerClass > NUM_PLAYER_CLASSES && !visit(Class, player.playerClass)) return false;
@@ -27,6 +27,10 @@ namespace SaveSelections {
             }
         }
         return true;
+    }
+
+    bool IsVanilla(GameSave& save) {
+        return VisitPlayers(save, [](Kind, int) { return false; });
     }
 
     template<class Visit>

@@ -13,9 +13,9 @@ static thread_local Monster* dropping;
 
 template<SpawnLoot& original>
 static bool __fastcall dropLoot(Monster* monster, void*, bool goldOnly) {
-    if (monster->clientSide || !HasGameplayPatches(PatchPoint::MonsterDropLootPrefix, PatchPoint::MonsterDropLootPostfix))
+    if (monster->clientSide || !HasGameplayPatches(sdk::Monster::DropLoot))
         return original(monster, goldOnly);
-    PatchScope scope(dropping, *monster);
+    ScopedValue scope(dropping, monster);
     return original(monster, goldOnly);
 }
 
@@ -57,14 +57,13 @@ static bool __fastcall releaseContents(Mimic* mimic, void*, std::vector<std::sha
     auto released = mimic->contents;
     bool result = setContents(mimic, std::move(contents));
     if (!result) return false;
-    auto add = reinterpret_cast<AddEntityFn>(moduleBaseAddress + 0x24AFC0);
     for (auto& original : released) {
         if (!original) continue;
         placeReward(nullptr, original, [&](auto& reward) {
             if (reward == original) return;
             original->insideShrineOrChest = true;
             original->die = true;
-            if (reward) add(mimic->level, reward);
+            if (reward) AddEntity(mimic->level, reward);
         });
     }
     return result;

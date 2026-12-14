@@ -1,6 +1,6 @@
 #include "Acolyte/logger.h"
 #include "parser.h"
-#include "toml.hpp"
+#include "toml_list.h"
 #include <vector>
 #include <string>
 #include <filesystem>
@@ -17,13 +17,12 @@ static std::optional<ModManifest> ReadManifest(const fs::path& filePath) {
         ModManifest manifest;
 
         mainLogger.LogDebug("Reading name");
-        std::optional<std::string> name = manifestToml["name"].value<std::string>();
-        if (name)
-            manifest.name = *name;
-        else {
+        auto name = manifestToml["name"].value<std::string>();
+        if (!name) {
             mainLogger.LogError(filePath.parent_path().filename().string() + "'s manifest has no name! Skipping...");
             return std::nullopt;
         }
+        manifest.name = *name;
 
         mainLogger.LogDebug("Reading version");
         std::optional<std::string> version = manifestToml["version"].value<std::string>();
@@ -37,24 +36,10 @@ static std::optional<ModManifest> ReadManifest(const fs::path& filePath) {
         }
 
         mainLogger.LogDebug("Reading dependencies");
-        if (manifestToml["dependencies"].is_array()) {
-            toml::array& dependencyArray = *manifestToml.get_as<toml::array>("dependencies");
-            for (auto&& elem : dependencyArray) {
-                std::optional<std::string> dependency = elem.value<std::string>();
-                if (dependency)
-                    manifest.dependencies.insert(*dependency);
-            }
-        }
+        manifest.dependencies.insert_range(ReadStringList(manifestToml["dependencies"]));
 
         mainLogger.LogDebug("Reading incompatibilities");
-        if (manifestToml["incompatible"].is_array()) {
-            toml::array& incompatibleArray = *manifestToml.get_as<toml::array>("incompatible");
-            for (auto&& elem : incompatibleArray) {
-                std::optional<std::string> incompatibility = elem.value<std::string>();
-                if (incompatibility)
-                    manifest.incompatible.insert(*incompatibility);
-            }
-        }
+        manifest.incompatible.insert_range(ReadStringList(manifestToml["incompatible"]));
 
         manifest.description = manifestToml["description"].value_or(std::string{});
         manifest.preview = manifestToml["preview"].value_or(std::string("preview.png"));

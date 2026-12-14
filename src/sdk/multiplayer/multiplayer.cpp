@@ -1,5 +1,6 @@
 #include <Acolyte/logger.h>
 #include <Acolyte/playerclass.h>
+#include <Acolyte/background.h>
 #include <Acolyte/utils.h>
 #include <Acolyte/lobby.h>
 #include <safetyhook.hpp>
@@ -19,7 +20,6 @@ using DrawHudFn = void(__thiscall*)(PlayerMenu* menuThis, sf::RenderTarget* rend
 using RandomPaletteFn = int(__thiscall*)(PlayerCustomizeMenu* customizeThis, unsigned slot, int character);
 
 static sdk::PlayerClass::GetPlayerClassFn GetPlayerClass = nullptr;
-static UpdateMenuFn UpdateClassBackgrounds = nullptr;
 static UpdateMenuFn UpdateClassPalettes = nullptr;
 
 static unsigned __cdecl CountConnections(Server* server) {
@@ -119,7 +119,7 @@ static int ChooseJoinAppearance(PlayerMenu* menu, int* randomizedClass = nullptr
                 // The selected background might only be available for the previous class
                 menu->selectedBackgroundIndex = -1;
                 menu->updateTextContainer = true;
-                UpdateClassBackgrounds(menu);
+                sdk::Background::Refresh(menu);
                 UpdateClassPalettes(menu);
             }
         }
@@ -362,7 +362,6 @@ namespace Multiplayer {
 
     bool InitMultiplayer() {
         GetPlayerClass = reinterpret_cast<sdk::PlayerClass::GetPlayerClassFn>(moduleBaseAddress + 0x31E430);
-        UpdateClassBackgrounds = reinterpret_cast<UpdateMenuFn>(moduleBaseAddress + 0x31CE80);
         UpdateClassPalettes = reinterpret_cast<UpdateMenuFn>(moduleBaseAddress + 0x31D030);
 
         static SafetyHookMid steamConnectionsHook = Utils::CreateMidHook(reinterpret_cast<void*>(moduleBaseAddress + 0x36B076), countSteamConnectionsDetour);

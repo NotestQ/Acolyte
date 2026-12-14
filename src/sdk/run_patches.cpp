@@ -1,8 +1,9 @@
 #include <gameplay_patches.h>
 #include <Vagante/game.h>
 #include <Acolyte/utils.h>
+#include <random_pool.h>
 #include <sdk_registry.h>
-#include <random>
+#include <cmath>
 
 using sdk::detail::PatchPoint;
 using sdk::LevelKind;
@@ -16,11 +17,11 @@ struct Transition {
 static thread_local Transition* transition;
 
 static void __fastcall nextLevel(GameEngine* game, void*, Level* existing) {
-    if (game->clientSide || !HasGameplayPatches(PatchPoint::RunNextLevelPrefix, PatchPoint::RunNextLevelPostfix))
+    if (game->clientSide || !HasGameplayPatches(sdk::Run::NextLevel))
         return loadNext(game, existing);
     Transition next{game};
     {
-        PatchScope scope(transition, next);
+        ScopedValue scope(transition, &next);
         loadNext(game, existing);
     }
     if (next.proposed && game->currLevel) {
@@ -29,63 +30,44 @@ static void __fastcall nextLevel(GameEngine* game, void*, Level* existing) {
     }
 }
 
-static void setDestination(GameEngine& game, LevelKind kind) {
+static void routeDestination(SafetyHookContext& ctx, GameEngine& game, LevelKind kind) {
     game.intermission = kind == LevelKind::Camp;
-    // A camp still needs the selected branch or boss room for the exit on its far side
-    if (game.intermission) return;
+    if (game.intermission) {
+        // Keep the branch or boss room for the exit on the other side of camp
+        ctx.eax = reinterpret_cast<uintptr_t>(game.currLevel);
+        ctx.eip = moduleBaseAddress + 0x1C35B3;
+        return;
+    }
     game.goToTutorial = kind == LevelKind::Tutorial;
     game.goToBranch = kind == LevelKind::Branch;
     game.goToArena = kind == LevelKind::Arena;
     game.goToFinalFight = kind == LevelKind::FinalFight;
+    ctx.eip = moduleBaseAddress + (game.goToTutorial ? 0x1C3C50 : 0x1C38FB);
 }
 
-static void routeDestination(SafetyHookContext& ctx, GameEngine& game, LevelKind kind) {
-    setDestination(game, kind);
-    if (kind == LevelKind::Camp) {
-        ctx.eax = reinterpret_cast<uintptr_t>(game.currLevel);
-        ctx.eip = moduleBaseAddress + 0x1C35B3;
-    }
-    else ctx.eip = moduleBaseAddress + (kind == LevelKind::Tutorial ? 0x1C3C50 : 0x1C38FB);
-}
-
-template<LevelKind proposed>
-static void destination(SafetyHookContext& ctx) {
+static void destination(SafetyHookContext& ctx, LevelKind original, uintptr_t* roomAddress = nullptr) {
     auto game = reinterpret_cast<GameEngine*>(ctx.edi);
     if (!transition || transition->game != game || transition->proposed) return;
-    if (proposed == LevelKind::Camp && !game->intermission) return;
+    if (original == LevelKind::Camp && !game->intermission) return;
     transition->proposed = true;
-    auto original = proposed;
-    if (proposed == LevelKind::Floor) {
+    if (original == LevelKind::Floor) {
         if (game->goToBranch) original = LevelKind::Branch;
         else if (game->goToArena) original = LevelKind::Arena;
         else if (game->goToFinalFight) original = LevelKind::FinalFight;
     }
     auto kind = original;
-    Room* room = nullptr;
+    Room* room = roomAddress ? reinterpret_cast<Room*>(*roomAddress) : nullptr;
     sdk::Destination next{*game, kind, game->floorIndex, room};
     Dispatch(PatchPoint::RunNextLevelPrefix, next);
-    if (kind == original) return;
     if (kind == LevelKind::CustomWorld) {
-        if (room) {
+        if (!room) return;
+        if (roomAddress) *roomAddress = reinterpret_cast<uintptr_t>(room);
+        else {
             ctx.ecx = reinterpret_cast<uintptr_t>(room);
             ctx.eip = moduleBaseAddress + 0x1C3532;
         }
     }
-    else routeDestination(ctx, *game, kind);
-}
-
-static void SelectCustomRoom(SafetyHookContext& ctx, uintptr_t& roomAddress) {
-    auto game = reinterpret_cast<GameEngine*>(ctx.edi);
-    if (!transition || transition->game != game || transition->proposed) return;
-    transition->proposed = true;
-    auto kind = LevelKind::CustomWorld;
-    auto room = reinterpret_cast<Room*>(roomAddress);
-    sdk::Destination next{*game, kind, game->floorIndex, room};
-    Dispatch(PatchPoint::RunNextLevelPrefix, next);
-    if (kind == LevelKind::CustomWorld) {
-        if (room) roomAddress = reinterpret_cast<uintptr_t>(room);
-    }
-    else routeDestination(ctx, *game, kind);
+    else if (kind != original) routeDestination(ctx, *game, kind);
 }
 
 template<sdk::Ending ending, uintptr_t skip>
@@ -111,7 +93,7 @@ static void endingCommitted(SafetyHookContext& ctx) {
 
 static void spawnBudget(SafetyHookContext& ctx) {
     auto& level = *reinterpret_cast<Level*>(ctx.ebx);
-    if (level.clientSide || !HasGameplayPatches(PatchPoint::SpawnBudgetPrefix, PatchPoint::SpawnBudgetPostfix)) return;
+    if (level.clientSide || !HasGameplayPatches(sdk::Spawn::Budget)) return;
     auto& native = *reinterpret_cast<float*>(ctx.ebp - 0x24);
     auto value = native;
     sdk::SpawnBudget budget{level, value};
@@ -148,11 +130,7 @@ static void spawnEnemy(SafetyHookContext& ctx) {
         type = candidates.front().type;
         return;
     }
-    std::vector<double> weights;
-    for (auto& enemy : candidates) weights.push_back(enemy.weight);
-    auto& rng = *reinterpret_cast<std::mt19937*>(moduleBaseAddress + 0x780C00);
-    std::discrete_distribution<size_t> pickEnemy(weights.begin(), weights.end());
-    type = candidates[pickEnemy(rng)].type;
+    type = candidates[PickWeighted(candidates)].type;
 }
 
 static void spawnedEnemy(SafetyHookContext& ctx) {
@@ -165,14 +143,20 @@ static void spawnedEnemy(SafetyHookContext& ctx) {
 
 static void InitRunPatches() {
     Utils::CreateHook(reinterpret_cast<void*>(moduleBaseAddress + 0x1C23B0), nextLevel, reinterpret_cast<void**>(&loadNext));
-    static SafetyHookMid campHook = Utils::CreateMidHook(reinterpret_cast<void*>(moduleBaseAddress + 0x1C35A6), destination<LevelKind::Camp>);
-    static SafetyHookMid tutorialHook = Utils::CreateMidHook(reinterpret_cast<void*>(moduleBaseAddress + 0x1C3C50), destination<LevelKind::Tutorial>);
-    static SafetyHookMid floorHook = Utils::CreateMidHook(reinterpret_cast<void*>(moduleBaseAddress + 0x1C38FB), destination<LevelKind::Floor>);
+    static SafetyHookMid campHook = Utils::CreateMidHook(reinterpret_cast<void*>(moduleBaseAddress + 0x1C35A6), [](SafetyHookContext& ctx) {
+        destination(ctx, LevelKind::Camp);
+    });
+    static SafetyHookMid tutorialHook = Utils::CreateMidHook(reinterpret_cast<void*>(moduleBaseAddress + 0x1C3C50), [](SafetyHookContext& ctx) {
+        destination(ctx, LevelKind::Tutorial);
+    });
+    static SafetyHookMid floorHook = Utils::CreateMidHook(reinterpret_cast<void*>(moduleBaseAddress + 0x1C38FB), [](SafetyHookContext& ctx) {
+        destination(ctx, LevelKind::Floor);
+    });
     static SafetyHookMid roomHook = Utils::CreateMidHook(reinterpret_cast<void*>(moduleBaseAddress + 0x1C34CF), [](SafetyHookContext& ctx) {
-        SelectCustomRoom(ctx, ctx.edx);
+        destination(ctx, LevelKind::CustomWorld, &ctx.edx);
     });
     static SafetyHookMid firstRoomHook = Utils::CreateMidHook(reinterpret_cast<void*>(moduleBaseAddress + 0x1C3532), [](SafetyHookContext& ctx) {
-        SelectCustomRoom(ctx, ctx.ecx);
+        destination(ctx, LevelKind::CustomWorld, &ctx.ecx);
     });
     static SafetyHookMid victoryHook = Utils::CreateMidHook(reinterpret_cast<void*>(moduleBaseAddress + 0x1C5BAD), endingProposed<sdk::Ending::Victory, 0x1C5CB9>);
     static SafetyHookMid defeatHook = Utils::CreateMidHook(reinterpret_cast<void*>(moduleBaseAddress + 0x1C7EBA), endingProposed<sdk::Ending::Defeat, 0x1C813A>);

@@ -4,6 +4,8 @@
 #include <Acolyte/utils.h>
 #include <Acolyte/logger.h>
 #include <extra_storage.h>
+#include <scoped_value.h>
+#include <module_handle.h>
 #include "multiplayer.h"
 #include <atomic>
 #include <deque>
@@ -25,8 +27,7 @@ static constexpr size_t chunkSize = 640;
 static constexpr size_t maxRecords = 4096;
 static constexpr size_t maxCalls = 256;
 static std::recursive_mutex netMutex;
-// An RPC or codec can call Attach while the network is already locked on this thread
-// Run its callbacks after the outermost lock releases the game state
+// An RPC can call Attach again. Run the callbacks after the outermost lock is released
 class NetworkLock {
     using Task = std::move_only_function<void()>;
     static inline thread_local NetworkLock* outer;
@@ -54,7 +55,7 @@ public:
 static std::atomic<bool> host{true}, enabled{false};
 void ModNet::Enable() { enabled = true; }
 static thread_local HMODULE registering;
-static thread_local std::string moduleName;
+static thread_local const std::string* moduleName;
 static thread_local bool serverCallback;
 
 struct RegisteredRpc {
@@ -66,29 +67,21 @@ static std::map<void*, RegisteredRpc> functions;
 static std::map<std::string, RegisteredRpc> names;
 
 void ModNet::RegisterModule(HMODULE module, std::string name, void(__cdecl* load)()) {
-    registering = module;
-    moduleName = std::move(name);
+    ScopedValue currentModule(registering, module);
+    ScopedValue currentName(moduleName, &name);
     try { load(); }
     catch (...) {
         NetworkLock lock;
         std::erase_if(names, [module](auto& e) { return e.second.module == module; });
         std::erase_if(functions, [module](auto& e) { return e.second.module == module; });
-        registering = nullptr;
-        moduleName.clear();
         throw;
     }
-    registering = nullptr;
-    moduleName.clear();
 }
 
 bool Net::detail::RegisterRpc(void* function, std::string name, Dispatch invoke) {
-    HMODULE module;
     if (!registering || !invoke || !function || name.empty() || name.size() > 512 ||
-        !GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
-            reinterpret_cast<LPCSTR>(function), &module) || module != registering) return false;
-    if (!GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
-        reinterpret_cast<LPCSTR>(invoke), &module) || module != registering) return false;
-    RegisteredRpc rpc{moduleName + "/" + name, invoke, module};
+        ModuleFromAddress(function) != registering || ModuleFromAddress(reinterpret_cast<const void*>(invoke)) != registering) return false;
+    RegisteredRpc rpc{*moduleName + "/" + name, invoke, registering};
     NetworkLock lock;
     if (names.contains(rpc.name) || functions.contains(function)) return false;
     functions.emplace(function, rpc);
@@ -146,8 +139,7 @@ struct RecordKey {
     auto operator<=>(const RecordKey&) const = default;
 };
 
-// An Attachment keeps its existing layout. Its shared pointer also remembers the incarnation
-// that supplied the data, so a handle kept across a reconnect can't publish to a replacement
+// A handle kept across a reconnect mustn't write to a new object with the same game ID
 struct SharedHandle {
     std::shared_ptr<void> data;
     uint64_t object, player, connection;
@@ -241,22 +233,24 @@ static bool Unpack(std::string_view bytes, Packet& p) {
     return bytes.empty();
 }
 
-// Each direction acknowledges the contiguous bytes it read. Dropped and repeated native snapshots
-// can slow the transfer, but they cannot invoke a callback twice
+// Only advance past bytes the other game has acknowledged. Vagante can resend a snapshot
 struct Pipe {
     std::deque<std::string> out;
     size_t queued = 0;
     uint32_t sending = 1, sentOffset = 0, reading = 1;
     std::string in;
+    bool CanPush(size_t bytes) const {
+        return out.size() < maxCalls && bytes <= maxQueue - queued;
+    }
+    void Queue(std::string bytes) {
+        out.push_back(std::move(bytes));
+        queued += out.back().size();
+    }
     bool Push(const Packet& packet) {
-        if (out.size() >= maxCalls) return false;
-        try {
-            auto bytes = Pack(packet);
-            if (bytes.size() > maxQueue - queued) return false;
-            out.push_back(std::move(bytes));
-            queued += out.back().size();
-            return true;
-        } catch (const std::length_error&) { return false; }
+        auto size = WireSize(packet);
+        if (size > maxMessage || !CanPush(size)) return false;
+        Queue(Pack(packet));
+        return true;
     }
     void Write(std::string& bytes, size_t room) {
         Extra::Number(bytes, reading);
@@ -290,6 +284,10 @@ struct Pipe {
     }
 };
 
+struct NativeIdentity {
+    uint64_t token = 0;
+    uint32_t born = 0;
+};
 struct Link {
     uint64_t token = 0, peerId = 0;
     size_t rosterCursor = 0;
@@ -298,8 +296,7 @@ struct Link {
     ClientConnectionData* connection = nullptr;
     std::weak_ptr<Player> player;
     Pipe pipe;
-    struct Identity { uint64_t token = 0; uint32_t born = 0; };
-    std::map<int, Identity> nativeIds;
+    std::map<int, NativeIdentity> nativeIds;
     std::set<uint64_t> retiring, present;
     size_t cursor = 0;
     std::map<RecordKey, uint64_t> sent, processed;
@@ -330,11 +327,9 @@ struct Pending {
     Packet packet;
     std::weak_ptr<Entity> object, player;
     std::weak_ptr<void> storage;
-    bool keyed = false, server = false;
-    uint64_t target = 0;
-    Route route{};
-    std::vector<std::weak_ptr<Entity>> arguments;
-    std::vector<bool> references;
+    bool keyed = false;
+    std::vector<std::pair<size_t, std::weak_ptr<Entity>>> objects;
+    std::function<std::string(void*)> write;
 };
 static std::deque<Pending> pending;
 static std::deque<Packet> incomingCalls;
@@ -345,7 +340,6 @@ struct Edit {
     std::string snapshot;
 };
 static std::map<RecordKey, Edit> edits;
-static std::map<uint64_t, Edit> unboundEdits;
 static uint64_t localPeerId;
 static std::map<std::weak_ptr<Entity>, uint32_t, std::owner_less<std::weak_ptr<Entity>>> appeared;
 static uint64_t retiredConnection;
@@ -367,15 +361,9 @@ static void AddObject(NativeObjects& objects, const std::shared_ptr<Entity>& ent
 
 static void AddCarried(NativeObjects& objects, const std::shared_ptr<Player>& player) {
     std::vector<std::shared_ptr<Item>> items;
-    auto& inventory = player->inventory;
-    if (inventory.items) {
-        for (int x = 0; x < 7; ++x)
-            for (int y = 0; y < 5; ++y) items.push_back(inventory.items[x][y]);
-    }
-    items.insert(items.end(), inventory.equipment.begin(), inventory.equipment.end());
-    items.push_back(inventory.currMeleeItem);
-    items.push_back(inventory.currRangeItem);
-    items.push_back(inventory.unarmedItem);
+    Extra::VisitInventoryItems(player->inventory, true, [&](const auto& item, const char*, int) {
+        if (item) items.push_back(item);
+    });
     std::set<Item*> seen;
     for (size_t i = 0; i < items.size(); ++i) {
         auto item = items[i];
@@ -480,12 +468,10 @@ static bool Invoke(const Packet& packet, Objects& objects, Net::Peer sender, boo
         if (id && !ref) return false;
         args.push_back({std::move(ref), bytes});
     }
-    auto previous = std::exchange(serverCallback, server);
-    bool ok = false;
-    try { ok = function->second.invoke(args, {std::move(sender)}); }
+    ScopedValue invoking(serverCallback, server);
+    try { return function->second.invoke(args, {std::move(sender)}); }
     catch (const std::exception& error) { netLogger.LogError("RPC " + packet.key.name + ": " + error.what()); }
-    serverCallback = previous;
-    return ok;
+    return false;
 }
 
 static bool Fanout(const Packet& packet, uint64_t target) {
@@ -494,64 +480,54 @@ static bool Fanout(const Packet& packet, uint64_t target) {
     if (bytes > maxMessage) return false;
     for (auto& link : links) {
         if (!link.token || !link.connection || !link.connection->active || (target && link.peerId != target)) continue;
-        if (link.pipe.out.size() >= maxCalls || bytes > maxQueue - link.pipe.queued) return false;
+        if (!link.pipe.CanPush(bytes)) return false;
         recipients.push_back(&link);
     }
-    for (auto* link : recipients) link->pipe.Push(packet);
-    return !recipients.empty();
+    if (recipients.empty()) return false;
+    auto message = Pack(packet);
+    for (auto* link : recipients) link->pipe.Queue(message);
+    return true;
 }
 
 static bool Resolve(Pending& entry, Objects& objects) {
-    auto resolve = [&](std::weak_ptr<Entity>& ref) {
-        auto object = ref.lock();
-        return objects.Find(object);
-    };
     if (entry.packet.kind != Packet::Call) {
-        entry.packet.key.object = resolve(entry.object);
+        entry.packet.key.object = objects.Find(entry.object.lock());
         if (!entry.packet.key.object) return false;
         if (entry.keyed) {
-            entry.packet.key.player = resolve(entry.player);
+            entry.packet.key.player = objects.Find(entry.player.lock());
             if (!entry.packet.key.player) return false;
         }
     }
-    for (size_t i = 0; i < entry.arguments.size(); ++i) {
-        if (!entry.references[i]) continue;
-        auto id = resolve(entry.arguments[i]);
+    for (auto& [index, object] : entry.objects) {
+        auto id = objects.Find(object.lock());
         if (!id) return false;
-        entry.packet.args[i].first = id;
+        entry.packet.args[index].first = id;
     }
     return true;
 }
 
-static void Flush(bool server) {
-    // Callbacks may queue more work. Move this batch out before dispatching
+static bool Expired(const Pending& entry) {
+    if (entry.packet.kind != Packet::Call && entry.object.expired()) return true;
+    if (entry.keyed && entry.player.expired()) return true;
+    return std::ranges::any_of(entry.objects, [](auto& arg) { return arg.second.expired(); });
+}
+
+static void FlushClient() {
     std::deque<Pending> batch;
     batch.swap(pending);
     for (auto& entry : batch) {
-        bool expired = (entry.packet.kind != Packet::Call && entry.object.expired()) ||
-            (entry.keyed && entry.player.expired());
-        for (size_t i = 0; i < entry.arguments.size(); ++i)
-            if (entry.references[i] && entry.arguments[i].expired()) expired = true;
-        if (expired) { unboundEdits.erase(entry.packet.operation); continue; }
-        if (entry.server != server || !Resolve(entry, server ? authority : replica)) {
+        if (Expired(entry)) continue;
+        auto& packet = entry.packet;
+        if (!Resolve(entry, replica) || !clientPipe.Push(packet)) {
             pending.push_back(std::move(entry));
             continue;
         }
-        auto& packet = entry.packet;
-        if (!server) {
-            if (!clientPipe.Push(packet)) { pending.push_back(std::move(entry)); continue; }
-            if (packet.kind == Packet::Create) {
-                auto request = requested.find(entry.storage);
-                if (request != requested.end()) request->second = {packet.key.object, packet.key.player};
-            }
-            auto edit = unboundEdits.find(packet.operation);
-            if (edit != unboundEdits.end()) {
-                edits.insert_or_assign(packet.key, std::move(edit->second));
-                unboundEdits.erase(edit);
-            }
-        } else if (packet.kind != Packet::Call) Accept(packet, localPeerId, true);
-        else if (entry.route == Route::Server) Invoke(packet, authority, PlayerInfo(localPeerId, true), true);
-        else Fanout(packet, entry.target);
+        if (packet.kind == Packet::Create) {
+            auto request = requested.find(entry.storage);
+            if (request != requested.end()) request->second = {packet.key.object, packet.key.player};
+        } else if (packet.kind == Packet::Publish) {
+            edits.insert_or_assign(packet.key, Edit{entry.storage, std::move(entry.write), packet.operation, std::move(packet.bytes)});
+        }
     }
 }
 
@@ -613,7 +589,7 @@ static void DiscardWaiters() {
     if (!waiters.empty()) NetworkLock::After([unused = std::exchange(waiters, {})] {});
 }
 
-static void RetireAttachmentRequests(uint64_t id) {
+static void RetireObject(uint64_t id) {
     if (!id) return;
     std::erase_if(pending, [id](const Pending& entry) {
         if (entry.packet.kind != Packet::Create) return false;
@@ -626,6 +602,8 @@ static void RetireAttachmentRequests(uint64_t id) {
         if (!found.empty()) NetworkLock::After([unused = std::move(found)] {});
         return true;
     });
+    if (auto object = replica.Find(id)) replica.ids.erase(object);
+    replica.objects.erase(id);
 }
 
 void ModNet::CancelAttachments() {
@@ -681,6 +659,11 @@ bool ModNet::Publish(const Extra::SharedRecord& record, const std::shared_ptr<vo
     return Extra::SubmitRecord(record, false);
 }
 
+static bool FitsPending(const Packet& packet) {
+    auto bytes = WireSize(packet);
+    return bytes <= maxMessage && Fits(pending, bytes, [](const Pending& entry) { return WireSize(entry.packet); });
+}
+
 bool Extra::SubmitRecord(const SharedRecord& record, bool create) {
     auto object = Primary(record);
     if (!object) return false;
@@ -689,7 +672,7 @@ bool Extra::SubmitRecord(const SharedRecord& record, bool create) {
         (object->type != TYPE_PLAYER && (object->type != TYPE_ITEM || object->netId < 0))) return false;
     if (pending.size() >= maxCalls) return false;
     Pending entry;
-    entry.server = IsAuthority(object);
+    bool server = IsAuthority(object);
     entry.object = object;
     entry.player = record.player;
     if (create) entry.storage = ::Storage(record.data);
@@ -703,17 +686,18 @@ bool Extra::SubmitRecord(const SharedRecord& record, bool create) {
     if (base != applied.end() && base->second.data.lock() == record.data) entry.packet.revision = base->second.revision;
     try { entry.packet.bytes = record.codec.write(record.data.get()); }
     catch (const std::exception&) { return false; }
-    if (WireSize(entry.packet) > maxMessage ||
-        !Fits(pending, WireSize(entry.packet), [](const auto& e) { return WireSize(e.packet); })) return false;
-    if (entry.server) {
+    if (!FitsPending(entry.packet)) return false;
+    if (server) {
         entry.packet.key.object = authority.Mint(object);
         entry.packet.key.player = authority.Mint(record.player);
         return Accept(std::move(entry.packet), localPeerId, true);
     }
-    if (!create) unboundEdits.emplace(entry.packet.operation, Edit{
-        record.data, record.codec.write, entry.packet.operation, entry.packet.bytes});
+    if (!create) {
+        entry.storage = record.data;
+        entry.write = record.codec.write;
+    }
     pending.push_back(std::move(entry));
-    Flush(false);
+    FlushClient();
     return true;
 }
 bool Net::detail::Send(Route route, uint64_t target, void* function, Arguments args) {
@@ -724,42 +708,34 @@ bool Net::detail::Send(Route route, uint64_t target, void* function, Arguments a
     Pending entry;
     entry.packet.kind = Packet::Call;
     entry.packet.key.name = found->second.name;
-    entry.route = route;
-    entry.target = target;
-    entry.server = serverCallback || (host && !networking);
     bool haveServer = false, haveClient = false;
     for (auto& arg : args) {
-        entry.packet.args.emplace_back(0, std::move(arg.bytes));
-        entry.arguments.push_back(arg.object);
-        entry.references.push_back(bool(arg.object));
         if (arg.object) {
+            entry.objects.emplace_back(entry.packet.args.size(), arg.object);
             if (authority.Find(arg.object) || (host && !networking)) haveServer = true;
             if (replica.Find(arg.object)) haveClient = true;
         }
+        entry.packet.args.emplace_back(0, std::move(arg.bytes));
     }
-    if (WireSize(entry.packet) > maxMessage ||
-        !Fits(pending, WireSize(entry.packet), [](const auto& e) { return WireSize(e.packet); })) return false;
+    if (!FitsPending(entry.packet)) return false;
     if (haveServer && haveClient) return false;
-    if (haveServer) entry.server = true;
-    if (haveClient) entry.server = false;
     if (host && !networking) {
         for (auto& arg : args) authority.Mint(arg.object);
         if (!Resolve(entry, authority)) return false;
         if (route == Route::Client && target != localPeerId) return false;
         return Invoke(entry.packet, authority, PlayerInfo(localPeerId, false), route == Route::Server);
     }
-    // Client-side host callbacks can target clients too. Send those through the host's own
-    // authenticated connection so they use the same object conversion as a guest call
+    // Send calls from the host's own client through its connection too
     entry.packet.operation = uint64_t(route);
     entry.packet.revision = target;
-    if (entry.server) {
+    if (haveServer || (!haveClient && serverCallback)) {
         if (!Resolve(entry, authority)) return false;
         entry.packet.sender = localPeerId;
         if (route == Route::Server) return Invoke(entry.packet, authority, PlayerInfo(localPeerId, true), true);
         return Fanout(entry.packet, target);
     }
     pending.push_back(std::move(entry));
-    Flush(false);
+    FlushClient();
     return true;
 }
 
@@ -774,42 +750,37 @@ static void Frame(Message& message, std::string_view bytes) {
     for (unsigned char byte : bytes) Multiplayer::WriteBits(&message, byte, 8, true);
 }
 
-static bool Frame(Message& message, std::string& bytes) {
-    if (!message.buffer || message.bit < 0 || message.overflowed) return false;
-    uint64_t bits = uint64_t(message.bufferSize) * 8;
-    if (bits < uint64_t(message.bit) + 48) return false;
-    int bit = message.bit, uncompressed = message.uncompressBit;
-    if (uint32_t(Multiplayer::ReadBits(&message, 32, true)) != channelTag) {
-        message.bit = bit;
-        message.uncompressBit = uncompressed;
-        return false;
-    }
+static bool Unframe(Message& message, std::string& bytes) {
+    if (message.overflowed || !Multiplayer::ReadTag(message, channelTag, 48)) return false;
     auto size = uint16_t(Multiplayer::ReadBits(&message, 16, true));
-    if (size > 2048 || bits < uint64_t(message.bit) + size * 8ull) return false;
+    if (size > 2048 || !Multiplayer::HasBits(message, size * 8u)) return false;
     bytes.reserve(size);
     for (unsigned i = 0; i < size; ++i) bytes.push_back(char(Multiplayer::ReadBits(&message, 8, true)));
     return true;
 }
 
-static void ResetClient() {
+static void ResetClientWorld() {
     ++localRun;
     DiscardWaiters();
     replica = {};
     appeared.clear();
-    retiredConnection = (std::max)(retiredConnection, connectionToken);
     edits.clear();
-    unboundEdits.clear();
-    std::erase_if(pending, [](auto& e) { return !e.server; });
+    pending.clear();
     clientPlayers.clear();
-    peerBindings = {};
     clientPipe = {};
-    connectionToken = localPeerId = 0;
-    clientWorld = 1;
-    clientGeneration = 0;
     waiting.clear();
     incomingCalls.clear();
     applied.clear();
     requested.clear();
+}
+
+static void ResetClient() {
+    ResetClientWorld();
+    retiredConnection = (std::max)(retiredConnection, connectionToken);
+    peerBindings = {};
+    connectionToken = localPeerId = 0;
+    clientWorld = 1;
+    clientGeneration = 0;
 }
 
 static void ResetServer() {
@@ -818,27 +789,14 @@ static void ResetServer() {
     authority = {};
     accepted.clear();
     serverPlayers.clear();
-    std::erase_if(pending, [](auto& e) { return e.server; });
 }
 
 void ModNet::BeginRun(GameEngine& game) {
     NetworkLock lock;
-    if ((activeClient && &game == &activeClient->gameEngine && networking) || (game.clientSide && networking)) {
-        // Ask for replay on the same authenticated connection, before binding any replacement objects
+    if (networking && (game.clientSide || (activeClient && &game == &activeClient->gameEngine))) {
+        // Keep the connection, the server will resend the new level's objects
         ++clientWorld;
-        ++localRun;
-        DiscardWaiters();
-        clientPipe = {};
-        waiting.clear();
-        incomingCalls.clear();
-        replica = {};
-        appeared.clear();
-        edits.clear();
-        unboundEdits.clear();
-        applied.clear();
-        requested.clear();
-        clientPlayers.clear();
-        std::erase_if(pending, [](auto& e) { return !e.server; });
+        ResetClientWorld();
     } else ResetServer();
 }
 
@@ -853,11 +811,10 @@ static void Sweep() {
     std::erase_if(accepted, [](auto& entry) {
         return !authority.Find(entry.first.object) || (entry.first.player && !authority.Find(entry.first.player));
     });
-    for (auto& link : links)
-        {
-            std::erase_if(link.sent, [](auto& entry) { return !accepted.contains(entry.first); });
-            std::erase_if(link.processed, [](auto& entry) { return !accepted.contains(entry.first); });
-        }
+    for (auto& link : links) {
+        std::erase_if(link.sent, [](auto& entry) { return !accepted.contains(entry.first); });
+        std::erase_if(link.processed, [](auto& entry) { return !accepted.contains(entry.first); });
+    }
     std::erase_if(edits, [](auto& e) { return e.second.data.expired(); });
 }
 
@@ -875,7 +832,6 @@ static void RefreshServer(Server& server) {
             link.token = NextId();
             link.peerId = NextId();
             link.connection = conn;
-            link.player = conn->player;
         }
         link.player = conn->player;
         authority.Mint(conn->player);
@@ -924,7 +880,7 @@ void ModNet::WriteState(Server& server, unsigned slot, Snapshot& snapshot, Messa
     static uint64_t swept;
     auto now = GetTickCount64();
     if (now - swept > 2000) { Sweep(); swept = now; }
-    Flush(true);
+    std::erase_if(pending, Expired);
     for (auto it = link.retiring.begin(); it != link.retiring.end();) {
         Packet retired{Packet::Retire};
         retired.key.name = "retired";
@@ -963,7 +919,6 @@ void ModNet::WriteState(Server& server, unsigned slot, Snapshot& snapshot, Messa
     auto countAt = out.size();
     Extra::Number(out, uint8_t(0));
     uint8_t count = 0;
-    // The native snapshot or the carrier's exact native item ID supplies the binding
     auto position = objects.lower_bound(int(link.cursor));
     for (size_t i = 0; i < objects.size() && count < 24 && int(out.size()) + 48 < room / 2; ++i) {
         if (position == objects.end()) position = objects.begin();
@@ -981,7 +936,7 @@ void ModNet::WriteState(Server& server, unsigned slot, Snapshot& snapshot, Messa
     out[countAt] = char(count);
     auto available = (std::min)(chunkSize, size_t(room) - out.size() - 20);
     link.pipe.Write(out, available);
-    Frame(message, std::string_view(out));
+    Frame(message, out);
 }
 
 static void ClientList(Client& client) {
@@ -1010,7 +965,7 @@ void ModNet::ReadState(Client& client, Message& message) {
     clientThread = GetCurrentThreadId();
     auto objects = Observe(client);
     std::string bytes;
-    if (!Frame(message, bytes)) return;
+    if (!Unframe(message, bytes)) return;
     std::string_view in(bytes);
     uint64_t token, player;
     uint32_t snapshot, world, generation;
@@ -1034,16 +989,11 @@ void ModNet::ReadState(Client& client, Message& message) {
     if (!connectionToken) clientWorld = world;
     connectionToken = token;
     if (world != clientWorld) return;
-    // Revoke bindings before delivering queued packets from this snapshot. The game can reuse
-    // an ID while this client still holds its previous object. Missed revocations require fresh proofs
+    // Vagante reuses IDs. Forget the old objects before reading calls for their replacements
     uint32_t missed = generation - clientGeneration;
     if (missed > replacements.size()) replica = {};
-    else for (uint32_t i = clientGeneration; i != generation; ++i) {
-        auto old = replacements[i % replacements.size()];
-        RetireAttachmentRequests(old);
-        if (auto object = replica.Find(old)) replica.ids.erase(object);
-        replica.objects.erase(old);
-    }
+    else for (uint32_t i = clientGeneration; i != generation; ++i)
+        RetireObject(replacements[i % replacements.size()]);
     clientGeneration = generation;
     localPeerId = player;
     for (unsigned i = 0; i < peers; ++i) {
@@ -1068,12 +1018,13 @@ void ModNet::ReadState(Client& client, Message& message) {
         auto found = objects.find(id);
         if (found == objects.end() || !found->second.object) continue;
         const auto& entry = found->second;
+        // An inventory item also has to belong to the same carrier on both games
         if (incarnation && entry.object->type == type && int32_t(appeared.at(entry.object) - born) >= 0 &&
             ((!carrier && !entry.carrier) || (carrier && entry.carrier && replica.Find(entry.carrier) == carrier)))
             replica.Bind(incarnation, entry.object);
     }
     ClientList(client);
-    Flush(false);
+    FlushClient();
     std::string complete;
     if (!clientPipe.Read(in, complete)) return;
     if (!complete.empty()) {
@@ -1082,9 +1033,7 @@ void ModNet::ReadState(Client& client, Message& message) {
             if (packet.kind == Packet::Accepted || packet.kind == Packet::Hydrate) ReceiveAccepted(packet);
             else if (packet.kind == Packet::Retire) {
                 auto id = packet.key.object;
-                RetireAttachmentRequests(id);
-                if (auto object = replica.Find(id)) replica.ids.erase(object);
-                replica.objects.erase(id);
+                RetireObject(id);
                 auto retired = [id](const auto& e) { return e.first.object == id || e.first.player == id; };
                 std::erase_if(waiting, retired);
                 std::erase_if(applied, retired);
@@ -1116,12 +1065,12 @@ static void clientInput(SafetyHookContext& ctx) {
     auto room = Room(message);
     NetworkLock lock;
     if (!connectionToken || client.netState != CLIENT_CONNECTED_AUTHENTICATED || room <= 32) return;
-    Flush(false);
+    FlushClient();
     std::string out;
     Extra::Number(out, connectionToken);
     Extra::Number(out, clientWorld);
     clientPipe.Write(out, (std::min)(chunkSize, size_t(room - 32)));
-    Frame(message, std::string_view(out));
+    Frame(message, out);
 }
 
 using ReceiveInput = void(__thiscall*)(Server*, CSteamID, int, Message*);
@@ -1130,7 +1079,7 @@ static void __fastcall serverInput(Server* server, void*, CSteamID source, int s
     receiveInput(server, source, slot, message);
     if (Multiplayer::vanillaHost || slot < 0 || size_t(slot) >= links.size() || !message) return;
     std::string bytes;
-    if (!Frame(*message, bytes)) return;
+    if (!Unframe(*message, bytes)) return;
     std::string_view in(bytes);
     uint64_t token;
     uint32_t world;
@@ -1155,6 +1104,7 @@ static void __fastcall serverInput(Server* server, void*, CSteamID source, int s
     if (!link.pipe.Read(in, complete) || complete.empty()) return;
     Packet packet;
     if (!Unpack(complete, packet)) return;
+    std::optional<NativeObjects> carried;
     auto alive = [&](uint64_t id) {
         if (!link.present.contains(id)) return false;
         auto object = authority.Find(id);
@@ -1162,10 +1112,12 @@ static void __fastcall serverInput(Server* server, void*, CSteamID source, int s
         auto native = server->netEntities.find(object->netId);
         if (native != server->netEntities.end() && native->second == object) return true;
         if (object->type != TYPE_ITEM) return false;
-        NativeObjects carried;
-        for (auto& player : server->gameEngine.players) if (player) AddCarried(carried, player);
-        auto item = carried.find(object->netId);
-        return item != carried.end() && item->second.object == object;
+        if (!carried) {
+            carried.emplace();
+            for (auto& player : server->gameEngine.players) if (player) AddCarried(*carried, player);
+        }
+        auto item = carried->find(object->netId);
+        return item != carried->end() && item->second.object == object;
     };
     if (packet.key.object && !alive(packet.key.object)) return;
     if (packet.key.player && !alive(packet.key.player)) return;

@@ -20,7 +20,7 @@ static void runAction(Player& player, PlayerAction original, PatchPoint prefix, 
     sdk::PlayerAction action{player};
     sdk::ActionResult result{action, false};
     if (Decide<sdk::ActionPrefix>(prefix, action)) {
-        PatchScope scope(current, result);
+        ScopedValue scope(current, &result);
         original(&player);
     }
     Dispatch(postfix, result);

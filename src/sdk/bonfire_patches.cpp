@@ -32,13 +32,13 @@ static void rested(SafetyHookContext& ctx) {
 }
 
 static void __fastcall cookDetour(Bonfire* bonfire, void*, const std::shared_ptr<Unit>& ingredient, const std::shared_ptr<Player>& player) {
-    if (!ingredient || bonfire->clientSide || !HasGameplayPatches(PatchPoint::BonfireCookPrefix, PatchPoint::BonfireCookPostfix))
+    if (!ingredient || bonfire->clientSide || !HasGameplayPatches(sdk::Bonfire::Cook))
         return cook(bonfire, ingredient, player);
     auto held = ingredient;
     auto owner = player;
     sdk::Cooked result{*bonfire, *held, owner.get(), ITEMTYPE_UNKNOWN, false};
     {
-        PatchScope scope(cooking, result);
+        ScopedValue scope(cooking, &result);
         cook(bonfire, held, owner);
     }
     Dispatch(PatchPoint::BonfireCookPostfix, result);

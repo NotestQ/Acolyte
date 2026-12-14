@@ -100,40 +100,36 @@ namespace sdk::Net {
                 });
         }
 
-        template<class Param, class Arg>
-        Argument Convert(Arg&& value) {
-            return MakeArgument(static_cast<Param>(std::forward<Arg>(value)));
+        // The receiver fills in RpcInfo. Only the other parameters go in the message
+        template<class P>
+        using RemoteParam = std::conditional_t<std::is_same_v<std::remove_cvref_t<P>, RpcInfo>,
+            std::tuple<>, std::tuple<std::type_identity<P>>>;
+
+        template<class... P, class... A>
+        Arguments PackArguments(std::tuple<std::type_identity<P>...>, A&&... args) {
+            static_assert(sizeof...(P) == sizeof...(A), "Wrong number of RPC arguments");
+            return {MakeArgument(static_cast<P>(std::forward<A>(args)))...};
         }
 
-        template<class... P>
-        auto RemoteParameters(void(*)(P...)) {
-            return std::tuple_cat([] {
-                if constexpr (std::is_same_v<std::remove_cvref_t<P>, RpcInfo>) return std::tuple<>{};
-                else return std::tuple<std::type_identity<P>>{};
-            }()...);
-        }
-
-        template<class F, class... A, size_t... I>
-        bool Call(Route route, uint64_t peer, F function, std::index_sequence<I...>, A&&... args) {
-            using Params = decltype(RemoteParameters(function));
-            static_assert(sizeof...(A) == std::tuple_size_v<Params>, "Wrong number of RPC arguments");
+        template<class... P, class... A>
+        bool Call(Route route, uint64_t peer, void(*function)(P...), A&&... args) {
             try {
                 return Send(route, peer, reinterpret_cast<void*>(function),
-                    {Convert<typename std::tuple_element_t<I, Params>::type>(std::forward<A>(args))...});
+                    PackArguments(std::tuple_cat(RemoteParam<P>{}...), std::forward<A>(args)...));
             } catch (const std::exception&) { return false; }
         }
     }
 
     template<class F, class... A>
     bool ToServer(F function, A&&... args) {
-        return detail::Call(detail::Route::Server, 0, function, std::index_sequence_for<A...>{}, std::forward<A>(args)...);
+        return detail::Call(detail::Route::Server, 0, function, std::forward<A>(args)...);
     }
     template<class F, class... A>
     bool ToClient(const Peer& peer, F function, A&&... args) {
-        return detail::Call(detail::Route::Client, peer.id, function, std::index_sequence_for<A...>{}, std::forward<A>(args)...);
+        return detail::Call(detail::Route::Client, peer.id, function, std::forward<A>(args)...);
     }
     template<class F, class... A>
     bool ToAllClients(F function, A&&... args) {
-        return detail::Call(detail::Route::AllClients, 0, function, std::index_sequence_for<A...>{}, std::forward<A>(args)...);
+        return detail::Call(detail::Route::AllClients, 0, function, std::forward<A>(args)...);
     }
 }

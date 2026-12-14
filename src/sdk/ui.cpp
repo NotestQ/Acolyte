@@ -253,14 +253,15 @@ namespace sdk::UI {
         return drawCallCount;
     }
 
-    static void DrawRectangle(sf::RenderTarget* target, sf::Vector2<float> position, sf::Vector2<float> size, sf::Color color) {
+    static void DrawQuad(sf::RenderTarget* target, sf::Vector2<float> position, sf::Vector2<float> size, sf::Color color,
+        sf::Vector2<float> textureSize = {}, sf::RenderStates* states = DefaultRenderStates) {
         sf::Vertex vertices[] = {
             {position, color, {}},
-            {{position.x + size.x, position.y}, color, {}},
-            {{position.x, position.y + size.y}, color, {}},
-            {{position.x + size.x, position.y + size.y}, color, {}}
+            {{position.x + size.x, position.y}, color, {textureSize.x, 0}},
+            {{position.x, position.y + size.y}, color, {0, textureSize.y}},
+            {{position.x + size.x, position.y + size.y}, color, textureSize}
         };
-        DrawVertices(target, vertices, 4, sf::TriangleStrip, DefaultRenderStates);
+        DrawVertices(target, vertices, 4, sf::TriangleStrip, states);
     }
 
     std::optional<sf::Rect<float>> PlayerHud::Place(sf::Rect<float> anchor, Side side, sf::Vector2<float> size, float gap) {
@@ -319,7 +320,7 @@ namespace sdk::UI {
         states.texture = sprite.texture;
         DrawVertices(target, frame, 36, sf::Quads, &states);
         float width = std::round((bounds.width - 4) * std::clamp(fraction, 0.f, 1.f));
-        if (width > 0) DrawRectangle(target, {dstX[1], dstY[1]}, {width, bounds.height - 6}, fill);
+        if (width > 0) DrawQuad(target, {dstX[1], dstY[1]}, {width, bounds.height - 6}, fill);
     }
 
     static void drawPlayerHudDetour(SafetyHookContext& ctx) {
@@ -342,7 +343,7 @@ namespace sdk::UI {
     void DrawRectangle(sf::RenderTarget* target, sf::Vector2<float> position, sf::Vector2<float> size, sf::Color color, sf::View& view) {
         auto previous = *GetView(target);
         SetView(target, &view);
-        DrawRectangle(target, position, size, color);
+        DrawQuad(target, position, size, color);
         SetView(target, &previous);
     }
 
@@ -353,7 +354,7 @@ namespace sdk::UI {
     static void DrawScrollArrow(sf::RenderTarget* target, sf::Vector2<float> position, bool down, sf::Color color) {
         for (int row = 0; row < 3; row++) {
             int width = down ? 5 - row * 2 : 1 + row * 2;
-            DrawRectangle(target, {position.x - width / 2, position.y + row}, {static_cast<float>(width), 1}, color);
+            DrawQuad(target, {position.x - width / 2, position.y + row}, {static_cast<float>(width), 1}, color);
         }
     }
 
@@ -402,20 +403,11 @@ namespace sdk::UI {
 
     void DrawTexture(sf::RenderTarget* target, sf::Texture* texture, sf::Vector2<float> position, sf::Vector2<float> size, sf::View& view) {
         if (!texture) return;
-        sf::Color white = {255, 255, 255, 255};
-        float width = static_cast<float>(texture->m_size.x);
-        float height = static_cast<float>(texture->m_size.y);
-        sf::Vertex vertices[] = {
-            {position, white, {0, 0}},
-            {{position.x + size.x, position.y}, white, {width, 0}},
-            {{position.x, position.y + size.y}, white, {0, height}},
-            {{position.x + size.x, position.y + size.y}, white, {width, height}}
-        };
         sf::RenderStates states = *DefaultRenderStates;
         states.texture = texture;
         auto previous = *GetView(target);
         SetView(target, &view);
-        DrawVertices(target, vertices, 4, sf::TriangleStrip, &states);
+        DrawQuad(target, position, size, {255, 255, 255, 255}, {float(texture->m_size.x), float(texture->m_size.y)}, &states);
         SetView(target, &previous);
     }
 

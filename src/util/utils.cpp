@@ -1,5 +1,6 @@
 // General utils not specifically Vagante related
 #include <Acolyte/utils.h>
+#include <module_handle.h>
 #include <MinHook.h>
 #include <stacktrace>
 #include <filesystem>
@@ -70,39 +71,18 @@ namespace Utils {
 
     std::optional<std::string> GetCallingModule()
     {
-        const int MAX_FRAMES = 64;
-        void* frames[MAX_FRAMES] = { 0 };
+        void* frames[64];
+        USHORT capture = CaptureStackBackTrace(1, 64, frames, nullptr);
+        auto acolyte = ModuleFromAddress(reinterpret_cast<const void*>(&GetCallingModule));
+        if (!acolyte) return std::nullopt;
 
-        USHORT capture = CaptureStackBackTrace(1, MAX_FRAMES, frames, nullptr);
-        auto moduleHandleBitflag = GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT;
-
-        // Current module path for comparison
-        HMODULE hCur = nullptr;
-        if (!GetModuleHandleExA(
-            moduleHandleBitflag,
-            reinterpret_cast<LPCSTR>(&GetCallingModule),
-            &hCur)) {
-            return std::nullopt;
-        }
-
-        char curPath[MAX_PATH] = { 0 };
-        DWORD curLen = GetModuleFileNameA(hCur, curPath, (DWORD)sizeof(curPath));
-        if (curLen == 0) return {};
-
-        // Walk captured frames and return the first module path that differs from current module
         for (USHORT i = 0; i < capture; ++i)
         {
-            HMODULE hMod = nullptr;
-            if (!GetModuleHandleExA(moduleHandleBitflag, reinterpret_cast<LPCSTR>(frames[i]), &hMod))
-                continue;
-
-            char path[MAX_PATH] = { 0 };
-            DWORD len = GetModuleFileNameA(hMod, path, (DWORD)sizeof(path));
-            if (len == 0)
-                continue;
-
-            if (_stricmp(path, curPath) != 0)
-                return std::string(path, len);
+            auto module = ModuleFromAddress(frames[i]);
+            if (!module || module == acolyte) continue;
+            char path[MAX_PATH];
+            DWORD len = GetModuleFileNameA(module, path, sizeof(path));
+            if (len) return std::string(path, len);
         }
 
         return std::nullopt;

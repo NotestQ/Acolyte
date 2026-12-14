@@ -21,7 +21,7 @@ struct RollContext {
 static thread_local RollContext* currentRoll;
 
 static ItemType __fastcall rollItemDetour(ItemGenerator* generator, void*, ItemPool* pool, int itemLevel, std::vector<ItemType>* exclude, int tries) {
-    if (!HasGameplayPatches(PatchPoint::LootRollPrefix, PatchPoint::LootRollPostfix))
+    if (!HasGameplayPatches(sdk::Loot::Roll))
         return rollItem(generator, pool, itemLevel, exclude, tries);
     RollContext roll{{}, {}, itemLevel};
     for (auto& [type, entry] : generator->itemPools) {
@@ -33,12 +33,12 @@ static ItemType __fastcall rollItemDetour(ItemGenerator* generator, void*, ItemP
     // A mod can start another roll while the game is rolling a subpool
     bool subpool = uintptr_t(_ReturnAddress()) == moduleBaseAddress + 0x245716;
     roll.root = subpool && currentRoll ? currentRoll->root : roll.pool;
-    PatchScope scope(currentRoll, roll);
+    ScopedValue scope(currentRoll, &roll);
     return rollItem(generator, pool, itemLevel, exclude, tries);
 }
 
 static void __vectorcall startAttack(Weapon* weapon, void*, float, float, float knockback, int damage, bool critical, int faction) {
-    if (weapon->clientSide || weapon->isDaggerThrown || !HasGameplayPatches(PatchPoint::WeaponStartAttackPrefix, PatchPoint::WeaponStartAttackPostfix))
+    if (weapon->clientSide || weapon->isDaggerThrown || !HasGameplayPatches(sdk::Weapon::StartAttack))
         return startSwing(weapon, nullptr, 0, 0, knockback, damage, critical, faction);
     auto wielder = weapon->parent;
     sdk::Attack attack{*weapon, wielder.get()};
@@ -49,7 +49,7 @@ static void __vectorcall startAttack(Weapon* weapon, void*, float, float, float 
 
 static void __fastcall releaseAttack(Weapon* weapon, void*) {
     if (weapon->clientSide || !weapon->swinging || weapon->stopSwingTriggered ||
-        !HasGameplayPatches(PatchPoint::WeaponReleaseAttackPrefix, PatchPoint::WeaponReleaseAttackPostfix)) return stopSwing(weapon);
+        !HasGameplayPatches(sdk::Weapon::ReleaseAttack)) return stopSwing(weapon);
     auto wielder = weapon->parent;
     sdk::Attack attack{*weapon, wielder.get()};
     Dispatch(PatchPoint::WeaponReleaseAttackPrefix, attack);
@@ -59,7 +59,7 @@ static void __fastcall releaseAttack(Weapon* weapon, void*) {
 
 static void FinishSwing(SafetyHookContext& ctx, uintptr_t weaponAddress) {
     auto& weapon = *reinterpret_cast<Weapon*>(weaponAddress);
-    if (weapon.clientSide || !weapon.swinging || !HasGameplayPatches(PatchPoint::WeaponResolveAttackPrefix, PatchPoint::WeaponResolveAttackPostfix)) return;
+    if (weapon.clientSide || !weapon.swinging || !HasGameplayPatches(sdk::Weapon::ResolveAttack)) return;
     auto wielder = weapon.parent;
     sdk::Attack attack{weapon, wielder.get()};
     Dispatch(PatchPoint::WeaponResolveAttackPrefix, attack);
@@ -125,7 +125,7 @@ static void rolledLoot(SafetyHookContext& ctx) {
 }
 
 static void __fastcall bonfireStep(Bonfire* bonfire, void*) {
-    HealingSource healing(bonfire);
+    ScopedValue healing(healingSource, bonfire);
     stepBonfire(bonfire);
 }
 

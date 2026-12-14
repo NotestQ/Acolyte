@@ -15,7 +15,7 @@ struct StatusAttempt {
 static thread_local StatusAttempt* applying;
 
 static void __fastcall applyDetour(Unit* unit, void*, StatusEffect* effect) {
-    if (!effect || unit->clientSide || !HasGameplayPatches(PatchPoint::UnitApplyStatusEffectPrefix, PatchPoint::UnitApplyStatusEffectPostfix))
+    if (!effect || unit->clientSide || !HasGameplayPatches(sdk::Unit::ApplyStatusEffect))
         return addStatus(unit, effect);
     int duration = effect->duration;
     auto type = effect->statusType;
@@ -39,7 +39,7 @@ static void __fastcall applyDetour(Unit* unit, void*, StatusEffect* effect) {
             effect->duration = duration;
         }
         StatusAttempt attempt{effect};
-        PatchScope scope(applying, attempt);
+        ScopedValue scope(applying, &attempt);
         addStatus(unit, effect);
         result.result = attempt.result;
     }
@@ -52,7 +52,7 @@ static void __fastcall applyDetour(Unit* unit, void*, StatusEffect* effect) {
 }
 
 static void __fastcall removeDetour(Unit* unit, void*, StatusEffectType type) {
-    if (unit->clientSide || !HasGameplayPatches(PatchPoint::UnitRemoveStatusEffectPrefix, PatchPoint::UnitRemoveStatusEffectPostfix))
+    if (unit->clientSide || !HasGameplayPatches(sdk::Unit::RemoveStatusEffect))
         return removeStatus(unit, type);
     auto original = type;
     sdk::RequestedStatus change{*unit, type};
